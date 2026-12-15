@@ -171,13 +171,13 @@ fn preserves_rust_legacy_rejection() {
         } else {
             assert!(demangle_owned(symbol).is_none(), "{symbol}");
         }
-        if super::is_rust_legacy_symbol(symbol) {
+        if super::legacy::is_rust_legacy_symbol(symbol) {
             assert!(expected.is_none(), "{symbol}");
         }
     }
     let utf = format!("_ZN{}föoE", "föo".len());
     expect(&utf, "föo");
-    assert!(!super::is_rust_legacy_symbol(&utf));
+    assert!(!super::legacy::is_rust_legacy_symbol(&utf));
 }
 #[test]
 fn limits_argument_pack_depth() {
