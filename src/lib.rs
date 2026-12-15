@@ -1401,6 +1401,11 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_source_name(&mut self) -> Option<Sym> {
+        let (start, end) = self.parse_source_name_range()?;
+        Some(Sym::span(start, end))
+    }
+
+    fn parse_source_name_range(&mut self) -> Option<(u32, u32)> {
         let len = self.parse_number()?;
         let end = self.pos.checked_add(len)?;
         if len == 0 || end > self.input.len() {
@@ -1410,12 +1415,14 @@ impl<'a> Parser<'a> {
         self.pos = end;
         let ident = &self.input[from..end];
         // GCC emits `_GLOBAL__N_…` as the source name of an anonymous namespace.
-        if ident.starts_with(b"_GLOBAL__N") {
-            return Some(self.d.push_str("(anonymous namespace)"));
-        }
+        let text: &[u8] = if ident.starts_with(b"_GLOBAL__N") {
+            b"(anonymous namespace)"
+        } else {
+            ident
+        };
         let start = self.d.buf.len() as u32;
-        self.d.buf.extend_from_slice(ident);
-        Some(Sym::span(start, self.d.buf.len() as u32))
+        self.d.append(text);
+        Some((start, self.d.buf.len() as u32))
     }
 
     fn parse_encoding(&mut self) -> Option<Sym> {
@@ -1634,6 +1641,27 @@ impl<'a> Parser<'a> {
                     pushed_last = false;
                     self.eat(b'M');
                     continue;
+                }
+                Some(b'1'..=b'9') => {
+                    // Keep a run of source names in locals. Returning an `Option<Sym>` for each one
+                    // goes through memory and stalls on store forwarding.
+                    let mut start = so_far.map(|scope| self.d.materialize_tail(scope).start);
+                    loop {
+                        if start.is_some() {
+                            self.d.append(b"::");
+                        }
+                        let (base_start, base_end) = self.parse_source_name_range()?;
+                        let mut name = Sym::span(base_start, base_end);
+                        if self.peek() == Some(b'B') {
+                            name.end = self.parse_abi_tags(name)?.end;
+                        }
+                        name.start = *start.get_or_insert(base_start);
+                        if !matches!(self.peek(), Some(b'1'..=b'9')) {
+                            so_far = Some(name);
+                            break;
+                        }
+                        self.d.push_sub(name);
+                    }
                 }
                 _ => {
                     so_far = Some(self.parse_unqualified(so_far)?);
