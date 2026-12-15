@@ -417,11 +417,30 @@ impl Demangler {
                 && ((sym.start < end && sym.end > start)
                     || (sym.base_start < end && sym.base_end > start))
         };
-        self.subs.iter().any(hit)
-            || self.template_params[..self.template_levels]
-                .iter()
-                .any(|level| level.iter().any(hit))
-            || self.packs.iter().any(|pack| pack.iter().any(hit))
+        self.saved().any(hit)
+    }
+
+    /// Every symbol that a later part of the name can still refer to.
+    fn saved(&self) -> impl Iterator<Item = &Sym> {
+        self.subs
+            .iter()
+            .chain(
+                self.template_params[..self.template_levels]
+                    .iter()
+                    .flatten(),
+            )
+            .chain(self.packs.iter().flatten())
+    }
+
+    fn saved_mut(&mut self) -> impl Iterator<Item = &mut Sym> {
+        self.subs
+            .iter_mut()
+            .chain(
+                self.template_params[..self.template_levels]
+                    .iter_mut()
+                    .flatten(),
+            )
+            .chain(self.packs.iter_mut().flatten())
     }
 
     fn qualify(&mut self, scope: Sym, leaf: Sym) -> Sym {
@@ -519,10 +538,7 @@ impl Demangler {
         }
         let new_args_start = self.buf.len() as u32;
         self.append_scratch();
-        let delta = new_args_start - args_start;
-        if delta != 0 {
-            self.shift_contained(args_start, args_end, delta);
-        }
+        self.retarget(args_start, args_end, new_args_start);
         name.as_name(
             start,
             self.buf.len() as u32,
@@ -762,20 +778,11 @@ impl Demangler {
         if delta == 0 {
             return;
         }
-        let shift = |sym: &mut Sym| {
+        self.saved_mut().for_each(|sym| {
             if !sym.side && sym.start >= from && sym.end <= to {
-                let shifted = sym.relocate((sym.start as i64 + delta) as u32);
-                *sym = shifted;
+                *sym = sym.relocate((sym.start as i64 + delta) as u32);
             }
-        };
-        for sym in &mut self.subs {
-            shift(sym);
-        }
-        for level in &mut self.template_params[..self.template_levels] {
-            for sym in level {
-                shift(sym);
-            }
-        }
+        });
     }
 
     /// Make `sym` occupy `[cursor, ...)`, dropping bytes that were written before it.
@@ -805,29 +812,6 @@ impl Demangler {
         Some(sym.relocate(new_start))
     }
 
-    /// Move ranges that lay entirely inside `[from, to)` by `delta`.
-    fn shift_contained(&mut self, from: u32, to: u32, delta: u32) {
-        self.touch_prefix(from);
-        let shift = |sym: &mut Sym| {
-            if !sym.side && sym.start >= from && sym.end <= to {
-                *sym = sym.relocate(sym.start + delta);
-            }
-        };
-        for sym in &mut self.subs {
-            shift(sym);
-        }
-        for level in &mut self.template_params[..self.template_levels] {
-            for sym in level {
-                shift(sym);
-            }
-        }
-        for pack in &mut self.packs {
-            for sym in pack {
-                shift(sym);
-            }
-        }
-    }
-
     fn insert_at(&mut self, pos: u32, bytes: &[u8]) {
         self.touch_prefix(pos);
         let at = pos as usize;
@@ -837,25 +821,11 @@ impl Demangler {
         self.buf.copy_within(at..old_len, at + extra);
         self.buf[at..at + extra].copy_from_slice(bytes);
         let amount = extra as u32;
-        for sym in &mut self.subs {
+        self.saved_mut().for_each(|sym| {
             if !sym.side {
                 shift_sym(sym, pos, amount);
             }
-        }
-        for level in &mut self.template_params[..self.template_levels] {
-            for sym in level {
-                if !sym.side {
-                    shift_sym(sym, pos, amount);
-                }
-            }
-        }
-        for pack in &mut self.packs {
-            for sym in pack {
-                if !sym.side {
-                    shift_sym(sym, pos, amount);
-                }
-            }
-        }
+        });
     }
 
     /// Keep substitutions that name `[from, to)` by moving that text out of the output buffer.
@@ -874,38 +844,19 @@ impl Demangler {
             let base_inside = sym.base_start >= from && sym.base_end <= to;
             (overlaps && !inside) || (base_overlaps && !base_inside)
         };
-        if self.subs.iter().any(bad)
-            || self.template_params[..self.template_levels]
-                .iter()
-                .any(|level| level.iter().any(bad))
-            || self.packs.iter().any(|pack| pack.iter().any(bad))
-        {
+        if self.saved().any(bad) {
             return None;
         }
         let new_base = self.side.len() as u32;
         self.side
             .extend_from_slice(&self.buf[from as usize..to as usize]);
         let delta = new_base as i64 - from as i64;
-        let shift = |sym: &mut Sym| {
-            if sym.side || sym.start < from || sym.end > to {
-                return;
+        self.saved_mut().for_each(|sym| {
+            if !sym.side && sym.start >= from && sym.end <= to {
+                *sym = sym.relocate((sym.start as i64 + delta) as u32);
+                sym.side = true;
             }
-            *sym = sym.relocate((sym.start as i64 + delta) as u32);
-            sym.side = true;
-        };
-        for sym in &mut self.subs {
-            shift(sym);
-        }
-        for level in &mut self.template_params[..self.template_levels] {
-            for sym in level {
-                shift(sym);
-            }
-        }
-        for pack in &mut self.packs {
-            for sym in pack {
-                shift(sym);
-            }
-        }
+        });
         Some(())
     }
 
