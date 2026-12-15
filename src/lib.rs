@@ -1030,7 +1030,6 @@ impl<'a> Parser<'a> {
             return None;
         }
         self.depth += 1;
-        // Return `parsed` as it is. Rewrapping a `Sym` here costs a copy at every level.
         let parsed = parse(self);
         self.depth -= 1;
         parsed
@@ -1323,8 +1322,8 @@ impl<'a> Parser<'a> {
                     continue;
                 }
                 Some(b'1'..=b'9') => {
-                    // Keep a run of source names in locals. Returning an `Option<Sym>` for each one
-                    // goes through memory and stalls on store forwarding.
+                    // Most of a typical name is a run of source names. Going through
+                    // `parse_unqualified` for each one is measurably slower.
                     let mut start = so_far.map(|scope| self.d.materialize_tail(scope).start);
                     loop {
                         if start.is_some() {
@@ -1493,26 +1492,9 @@ impl<'a> Parser<'a> {
             if self.peek() == Some(b'Q') {
                 return None;
             }
-            // `parse_list_item`, written out. Sharing it slows this loop down measurably.
-            let mark = self.d.buf.len() as u32;
-            if !first {
-                self.d.append(b", ");
-            }
-            let cursor = self.d.buf.len() as u32;
-            let arg = self.parse_template_arg()?;
-            let arg = self.d.place_at_cursor(arg, cursor)?;
+            let arg = self.parse_list_item(&mut first, Self::parse_template_arg)?;
             // Drop scopes opened while parsing this argument.
             self.d.template_levels = base_level;
-            if arg.is(EMPTY_PACK) {
-                // Keep the parameter slot, but do not print an empty expansion.
-                self.d.detach_tail(cursor)?;
-                self.d.truncate(mark);
-                if track {
-                    self.d.push_template_arg(Sym::blank(mark))?;
-                }
-                continue;
-            }
-            first = false;
             if track {
                 self.d.push_template_arg(arg)?;
             }
@@ -1547,7 +1529,6 @@ impl<'a> Parser<'a> {
         self.d.place_at_cursor(item, cursor)
     }
 
-    #[inline(always)]
     fn parse_template_arg(&mut self) -> Option<Sym> {
         let sym = match self.peek() {
             Some(b'X') => self.parse_expression_template_arg()?,
