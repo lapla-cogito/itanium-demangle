@@ -528,16 +528,16 @@ impl Demangler {
         .clear_qualifiers()
     }
 
-    /// `'*'`, `'&'`, or `'O'` for `&&`.
-    fn wrap_pointer(&mut self, inner: Sym, kind: u8) -> Option<Sym> {
-        if kind != b'*'
-            && let Some(collapsed) = self.collapse_ref(inner, kind == b'O')
+    /// `code` is `P`, `R`, or `O`.
+    fn wrap_pointer(&mut self, inner: Sym, code: u8) -> Option<Sym> {
+        if code != b'P'
+            && let Some(collapsed) = self.collapse_ref(inner, code == b'O')
         {
             return Some(collapsed);
         }
-        let token: &[u8] = match kind {
-            b'*' => b"*",
-            b'&' => b"&",
+        let token: &[u8] = match code {
+            b'P' => b"*",
+            b'R' => b"&",
             b'O' => b"&&",
             _ => return None,
         };
@@ -920,6 +920,33 @@ fn shift_range(start: &mut u32, end: &mut u32, pos: u32, amount: u32) {
     } else {
         *end += amount;
     }
+}
+
+fn builtin_type(code: u8) -> Option<&'static str> {
+    Some(match code {
+        b'v' => "void",
+        b'w' => "wchar_t",
+        b'b' => "bool",
+        b'c' => "char",
+        b'a' => "signed char",
+        b'h' => "unsigned char",
+        b's' => "short",
+        b't' => "unsigned short",
+        b'i' => "int",
+        b'j' => "unsigned int",
+        b'l' => "long",
+        b'm' => "unsigned long",
+        b'x' => "long long",
+        b'y' => "unsigned long long",
+        b'n' => "__int128",
+        b'o' => "unsigned __int128",
+        b'f' => "float",
+        b'd' => "double",
+        b'e' => "long double",
+        b'g' => "__float128",
+        b'z' => "...",
+        _ => return None,
+    })
 }
 
 struct Expr {
@@ -1860,96 +1887,13 @@ impl<'a> Parser<'a> {
         parsed
     }
 
-    fn push_builtin(&mut self, text: &str) -> Sym {
-        self.d.push_str(text)
-    }
-
     fn parse_type_inner(&mut self) -> Option<Sym> {
-        match self.peek()? {
-            b'v' => {
-                self.pos += 1;
-                Some(self.push_builtin("void"))
-            }
-            b'w' => {
-                self.pos += 1;
-                Some(self.push_builtin("wchar_t"))
-            }
-            b'b' => {
-                self.pos += 1;
-                Some(self.push_builtin("bool"))
-            }
-            b'c' => {
-                self.pos += 1;
-                Some(self.push_builtin("char"))
-            }
-            b'a' => {
-                self.pos += 1;
-                Some(self.push_builtin("signed char"))
-            }
-            b'h' => {
-                self.pos += 1;
-                Some(self.push_builtin("unsigned char"))
-            }
-            b's' => {
-                self.pos += 1;
-                Some(self.push_builtin("short"))
-            }
-            b't' => {
-                self.pos += 1;
-                Some(self.push_builtin("unsigned short"))
-            }
-            b'i' => {
-                self.pos += 1;
-                Some(self.push_builtin("int"))
-            }
-            b'j' => {
-                self.pos += 1;
-                Some(self.push_builtin("unsigned int"))
-            }
-            b'l' => {
-                self.pos += 1;
-                Some(self.push_builtin("long"))
-            }
-            b'm' => {
-                self.pos += 1;
-                Some(self.push_builtin("unsigned long"))
-            }
-            b'x' => {
-                self.pos += 1;
-                Some(self.push_builtin("long long"))
-            }
-            b'y' => {
-                self.pos += 1;
-                Some(self.push_builtin("unsigned long long"))
-            }
-            b'n' => {
-                self.pos += 1;
-                Some(self.push_builtin("__int128"))
-            }
-            b'o' => {
-                self.pos += 1;
-                Some(self.push_builtin("unsigned __int128"))
-            }
-            b'f' => {
-                self.pos += 1;
-                Some(self.push_builtin("float"))
-            }
-            b'd' => {
-                self.pos += 1;
-                Some(self.push_builtin("double"))
-            }
-            b'e' => {
-                self.pos += 1;
-                Some(self.push_builtin("long double"))
-            }
-            b'g' => {
-                self.pos += 1;
-                Some(self.push_builtin("__float128"))
-            }
-            b'z' => {
-                self.pos += 1;
-                Some(self.push_builtin("..."))
-            }
+        let code = self.peek()?;
+        if let Some(builtin) = builtin_type(code) {
+            self.pos += 1;
+            return Some(self.d.push_str(builtin));
+        }
+        match code {
             b'D' if self.peek_at(1) == Some(b'p') => {
                 let sym = self.parse_pack_expansion()?;
                 self.push_sub(sym);
@@ -1988,24 +1932,10 @@ impl<'a> Parser<'a> {
                 self.push_sub(sym);
                 Some(sym)
             }
-            b'P' => {
+            b'P' | b'R' | b'O' => {
                 self.pos += 1;
                 let inner = self.parse_type()?;
-                let sym = self.d.wrap_pointer(inner, b'*')?;
-                self.push_sub(sym);
-                Some(sym)
-            }
-            b'R' => {
-                self.pos += 1;
-                let inner = self.parse_type()?;
-                let sym = self.d.wrap_pointer(inner, b'&')?;
-                self.push_sub(sym);
-                Some(sym)
-            }
-            b'O' => {
-                self.pos += 1;
-                let inner = self.parse_type()?;
-                let sym = self.d.wrap_pointer(inner, b'O')?;
+                let sym = self.d.wrap_pointer(inner, code)?;
                 self.push_sub(sym);
                 Some(sym)
             }
@@ -2027,26 +1957,13 @@ impl<'a> Parser<'a> {
                 }
             }
             b'S' if self.peek_at(1) != Some(b't') => {
-                let mut is_subst = false;
-                let name = if self.peek() == Some(b'S') {
-                    let subst = self.parse_substitution()?;
-                    is_subst = true;
-                    subst
-                } else {
-                    self.parse_unscoped_name()?
-                };
+                let name = self.parse_substitution()?;
                 if self.peek() == Some(b'I') {
-                    if !is_subst {
-                        self.push_sub(name);
-                    }
                     let (args_start, args_end) = self.parse_template_args(false)?;
                     let sym = self.d.attach_template_args(name, args_start, args_end);
                     self.push_sub(sym);
                     Some(sym)
-                } else if is_subst {
-                    Some(name)
                 } else {
-                    self.push_sub(name);
                     Some(name)
                 }
             }
