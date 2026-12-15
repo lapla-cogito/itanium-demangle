@@ -991,46 +991,43 @@ impl Demangler {
         self.buf.truncate(pos as usize);
     }
 
-    fn range_eq(&self, sym: Sym, text: &str) -> bool {
-        self.sym_bytes(sym) == text.as_bytes()
-    }
-
-    fn write_literal(&mut self, ty: Sym, value: &str) -> Option<Sym> {
+    /// `code` is the mangled spelling of `ty`.
+    ///
+    /// A builtin code has just been written at the tail, so its text can be replaced. `T_` or a
+    /// substitution may also read `int`, but that text belongs to an earlier name.
+    fn write_literal(&mut self, ty: Sym, code: &[u8], value: &str) -> Option<Sym> {
         let (negative, digits) = value
             .strip_prefix('n')
             .map_or((false, value), |digits| (true, digits));
-        if self.range_eq(ty, "bool") && !negative {
-            self.truncate(ty.start);
-            let word = match digits {
-                "0" => "false",
-                "1" => "true",
-                _ => return None,
-            };
-            return Some(self.push_str(word));
-        }
-        if self.range_eq(ty, "std::nullptr_t") {
-            self.truncate(ty.start);
-            return Some(self.push_str("nullptr"));
-        }
-        if self.range_eq(ty, "int") {
-            self.truncate(ty.start);
-            return Some(self.push_number(negative, digits));
-        }
-        if self.range_eq(ty, "float")
-            || self.range_eq(ty, "double")
-            || self.range_eq(ty, "long double")
-        {
-            self.truncate(ty.start);
-            if negative {
-                self.append(b"-");
+        match code {
+            b"b" if !negative => {
+                self.truncate(ty.start);
+                let word = match digits {
+                    "0" => "false",
+                    "1" => "true",
+                    _ => return None,
+                };
+                return Some(self.push_str(word));
             }
-            self.append(b"[");
-            self.append(digits.as_bytes());
-            self.append(b"]");
-            return Some(Sym::span(
-                self.buf.len() as u32 - digits.len() as u32 - 2 - u32::from(negative),
-                self.buf.len() as u32,
-            ));
+            b"Dn" => {
+                self.truncate(ty.start);
+                return Some(self.push_str("nullptr"));
+            }
+            b"i" => {
+                self.truncate(ty.start);
+                return Some(self.push_number(negative, digits));
+            }
+            b"f" | b"d" | b"e" => {
+                self.truncate(ty.start);
+                if negative {
+                    self.append(b"-");
+                }
+                self.append(b"[");
+                self.append(digits.as_bytes());
+                self.append(b"]");
+                return Some(Sym::span(ty.start, self.buf.len() as u32));
+            }
+            _ => {}
         }
         // `(type)number`. The type text stays addressable for substitutions.
         let ty = if ty.side || ty.end as usize != self.buf.len() {
@@ -2068,19 +2065,16 @@ impl<'a> Parser<'a> {
         if self.peek() == Some(b'Z') {
             return None;
         }
+        let code_start = self.pos;
         let ty = self.parse_type()?;
-        if self.peek() == Some(b'E') && self.d.range_eq(ty, "std::nullptr_t") {
-            self.pos += 1;
-            self.d.truncate(ty.start);
-            return Some(self.d.push_str("nullptr"));
-        }
+        let code = &self.input[code_start..self.pos];
         let start = self.pos;
         while self.peek().is_some_and(|byte| byte != b'E') {
             self.pos += 1;
         }
         let value = std::str::from_utf8(&self.input[start..self.pos]).ok()?;
         self.eat(b'E')?;
-        self.d.write_literal(ty, value)
+        self.d.write_literal(ty, code, value)
     }
 
     fn parse_template_param(&mut self) -> Option<Sym> {
@@ -3062,6 +3056,18 @@ mod tests {
             "f<int, char>(int const&, char const&)::x",
         );
         expect("_ZN3Foo5applyIJ3Bar3BazEEEv", "Foo::apply<Bar, Baz>");
+    }
+
+    #[test]
+    fn literal_of_dependent_type_keeps_its_cast() {
+        expect("_ZZ1fIiEv1AILT_3EEE1x", "f<int>(A<(int)3>)::x");
+        expect("_ZZ1fIbEv1AILT_1EEE1x", "f<bool>(A<(bool)1>)::x");
+        expect("_ZZ1fIdEv1AILT_3ff0EEE1x", "f<double>(A<(double)3ff0>)::x");
+        expect(
+            "_ZZ1fIJidEEvDp1AILT_3EEE1x",
+            "f<int, double>(A<(int)3>, A<(double)3>)::x",
+        );
+        expect("_Z1fIL3int5ES0_Evv", "f<(int)5, int>");
     }
 
     #[test]
