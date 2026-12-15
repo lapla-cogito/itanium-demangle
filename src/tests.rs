@@ -290,6 +290,14 @@ fn preserves_pointer_declarator_order() {
     expect("_Z1fIJRPA3_iEEvv", "f<int (*&) [3]>");
 }
 #[test]
+fn puts_member_pointer_inside_its_group() {
+    expect("_Z1fIM1BPFiiEEvv", "f<int (* B::*)(int)>");
+    expect("_Z1fIM1BPA3_iEvv", "f<int (* B::*) [3]>");
+    expect("_Z1fIM1AM1BFivEEvv", "f<int (B::* A::*)()>");
+    expect("_Z1fIM1BFivEEvv", "f<int (B::*)()>");
+}
+
+#[test]
 fn preserves_expression_parentheses() {
     expect("_Z1fIXplLi1ELi2EEEvv", "f<(1)+(2)>");
     expect("_Z1fIXngLi1EEEvv", "f<-(1)>");

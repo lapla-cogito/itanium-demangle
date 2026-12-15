@@ -621,6 +621,12 @@ impl Demangler {
         token.extend_from_slice(self.sym_bytes(class_ty));
         token.extend_from_slice(b"::*");
         let member = self.editable(member);
+        if member.group != NO_DECL {
+            let close = find_close(&self.buf, member.group)?;
+            token.insert(0, b' ');
+            self.insert_at(close, &token);
+            return Some(shift_local(member, close, token.len() as u32));
+        }
         if member.suffix != NO_DECL && self.buf.get(member.suffix as usize) == Some(&b'(') {
             let at = member.suffix;
             let needs_space =
@@ -637,7 +643,7 @@ impl Demangler {
             sym.group = at + u32::from(needs_space);
             return Some(sym);
         }
-        if member.suffix != NO_DECL || member.group != NO_DECL {
+        if member.suffix != NO_DECL {
             return None;
         }
         let member = self.materialize_tail(member);
