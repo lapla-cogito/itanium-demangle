@@ -29,9 +29,10 @@ pub struct Demangler {
     expand_len: Option<usize>,
     /// Record substitutions. Later copies of a pack pattern leave this off.
     record_subs: bool,
-    /// `insert`/`retarget` before this offset sets `prefix_dirty`. Zero disables the check.
-    edit_base: u32,
-    prefix_dirty: bool,
+    /// Lowest offset that `insert_at`, `retarget`, and the like have touched.
+    ///
+    /// An empty pack expansion drops its text, which is only safe if the text before it is intact.
+    lowest_edit: u32,
     /// Inside a lambda signature. `T_` there is that lambda's `auto`.
     in_lambda_sig: bool,
     /// Local names and expression literals print parameter lists.
@@ -45,10 +46,6 @@ pub struct Demangler {
     /// Rust legacy names have that shape. Tracking it here avoids a second scan of the
     /// unparsed parameter types.
     legacy_plain: bool,
-    /// One of those source names contains `.llvm.`. The legacy scan can then truncate.
-    legacy_llvm_in_name: bool,
-    /// One of those source names contains a non-ASCII byte. Those names are not legacy Rust.
-    legacy_high_bit: bool,
 }
 
 /// Demangle one symbol with a thread-local [`Demangler`].
@@ -137,13 +134,6 @@ fn suffix_is_legacy(suffix: &[u8]) -> bool {
         Some(b'.') => suffix.iter().copied().all(is_symbol_byte),
         Some(_) => false,
     }
-}
-
-fn rejects_rust_legacy(symbol: &str, suffix: &[u8], llvm_in_name: bool, high_bit: bool) -> bool {
-    if llvm_in_name {
-        return is_rust_legacy_symbol(symbol);
-    }
-    !high_bit && suffix_is_legacy(suffix)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -253,31 +243,6 @@ impl Sym {
     }
 }
 
-struct Snapshot {
-    buf: Vec<u8>,
-    side: Vec<u8>,
-    scratch: Vec<u8>,
-    subs: Vec<Sym>,
-    packs: Vec<Vec<Sym>>,
-    template_params: Vec<Vec<Sym>>,
-    template_levels: usize,
-    depth: u32,
-    in_arg_pack: bool,
-    expanding: bool,
-    pack_index: usize,
-    expand_len: Option<usize>,
-    record_subs: bool,
-    edit_base: u32,
-    prefix_dirty: bool,
-    in_lambda_sig: bool,
-    show_params: bool,
-    type_depth: u32,
-    defer_depth: u32,
-    legacy_plain: bool,
-    legacy_llvm_in_name: bool,
-    legacy_high_bit: bool,
-}
-
 impl Default for Demangler {
     fn default() -> Self {
         Self::new()
@@ -300,15 +265,12 @@ impl Demangler {
             pack_index: 0,
             expand_len: None,
             record_subs: true,
-            edit_base: 0,
-            prefix_dirty: false,
+            lowest_edit: u32::MAX,
             in_lambda_sig: false,
             show_params: false,
             defer_depth: 0,
             type_depth: 0,
             legacy_plain: false,
-            legacy_llvm_in_name: false,
-            legacy_high_bit: false,
         }
     }
 
@@ -327,15 +289,12 @@ impl Demangler {
         self.pack_index = 0;
         self.expand_len = None;
         self.record_subs = true;
-        self.edit_base = 0;
-        self.prefix_dirty = false;
+        self.lowest_edit = u32::MAX;
         self.in_lambda_sig = false;
         self.show_params = false;
         self.defer_depth = 0;
         self.type_depth = 0;
         self.legacy_plain = false;
-        self.legacy_llvm_in_name = false;
-        self.legacy_high_bit = false;
 
         let input = symbol.as_bytes();
         let pos = if input.starts_with(b"_Z") {
@@ -355,10 +314,10 @@ impl Demangler {
         };
         let mut sym = parser.parse_encoding()?;
         let end_pos = parser.pos;
-        let legacy_plain = parser.d.legacy_plain;
-        let legacy_llvm = parser.d.legacy_llvm_in_name;
-        let legacy_high = parser.d.legacy_high_bit;
-        if legacy_plain && rejects_rust_legacy(symbol, &input[end_pos..], legacy_llvm, legacy_high)
+        // The suffix check rules out nearly every C++ name before the full scan.
+        if parser.d.legacy_plain
+            && suffix_is_legacy(&input[end_pos..])
+            && is_rust_legacy_symbol(symbol)
         {
             return None;
         }
@@ -419,61 +378,7 @@ impl Demangler {
     }
 
     fn touch_prefix(&mut self, pos: u32) {
-        if pos < self.edit_base {
-            self.prefix_dirty = true;
-        }
-    }
-
-    fn snapshot(&self) -> Snapshot {
-        Snapshot {
-            buf: self.buf.clone(),
-            side: self.side.clone(),
-            scratch: self.scratch.clone(),
-            subs: self.subs.clone(),
-            packs: self.packs.clone(),
-            template_params: self.template_params.clone(),
-            template_levels: self.template_levels,
-            depth: self.depth,
-            in_arg_pack: self.in_arg_pack,
-            expanding: self.expanding,
-            pack_index: self.pack_index,
-            expand_len: self.expand_len,
-            record_subs: self.record_subs,
-            edit_base: self.edit_base,
-            prefix_dirty: self.prefix_dirty,
-            in_lambda_sig: self.in_lambda_sig,
-            show_params: self.show_params,
-            type_depth: self.type_depth,
-            defer_depth: self.defer_depth,
-            legacy_plain: self.legacy_plain,
-            legacy_llvm_in_name: self.legacy_llvm_in_name,
-            legacy_high_bit: self.legacy_high_bit,
-        }
-    }
-
-    fn restore(&mut self, snap: Snapshot) {
-        self.buf = snap.buf;
-        self.side = snap.side;
-        self.scratch = snap.scratch;
-        self.subs = snap.subs;
-        self.packs = snap.packs;
-        self.template_params = snap.template_params;
-        self.template_levels = snap.template_levels;
-        self.depth = snap.depth;
-        self.in_arg_pack = snap.in_arg_pack;
-        self.expanding = snap.expanding;
-        self.pack_index = snap.pack_index;
-        self.expand_len = snap.expand_len;
-        self.record_subs = snap.record_subs;
-        self.edit_base = snap.edit_base;
-        self.prefix_dirty = snap.prefix_dirty;
-        self.in_lambda_sig = snap.in_lambda_sig;
-        self.show_params = snap.show_params;
-        self.type_depth = snap.type_depth;
-        self.defer_depth = snap.defer_depth;
-        self.legacy_plain = snap.legacy_plain;
-        self.legacy_llvm_in_name = snap.legacy_llvm_in_name;
-        self.legacy_high_bit = snap.legacy_high_bit;
+        self.lowest_edit = self.lowest_edit.min(pos);
     }
 
     fn append(&mut self, bytes: &[u8]) {
@@ -1422,6 +1327,11 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_source_name(&mut self) -> Option<Sym> {
+        let (start, end) = self.parse_source_name_range()?;
+        Some(Sym::span(start, end))
+    }
+
+    fn parse_source_name_range(&mut self) -> Option<(u32, u32)> {
         let len = self.parse_number()?;
         let end = self.pos.checked_add(len)?;
         if len == 0 || end > self.input.len() {
@@ -1430,21 +1340,15 @@ impl<'a> Parser<'a> {
         let from = self.pos;
         self.pos = end;
         let ident = &self.input[from..end];
-        if self.d.legacy_plain {
-            if ident.iter().any(|byte| byte & 0x80 != 0) {
-                self.d.legacy_high_bit = true;
-            }
-            if ident.len() >= 6 && ident.windows(6).any(|window| window == b".llvm.") {
-                self.d.legacy_llvm_in_name = true;
-            }
-        }
         // GCC emits `_GLOBAL__N_…` as the source name of an anonymous namespace.
-        if ident.starts_with(b"_GLOBAL__N") {
-            return Some(self.d.push_str("(anonymous namespace)"));
-        }
+        let text: &[u8] = if ident.starts_with(b"_GLOBAL__N") {
+            b"(anonymous namespace)"
+        } else {
+            ident
+        };
         let start = self.d.buf.len() as u32;
-        self.d.buf.extend_from_slice(ident);
-        Some(Sym::span(start, self.d.buf.len() as u32))
+        self.d.append(text);
+        Some((start, self.d.buf.len() as u32))
     }
 
     fn parse_encoding(&mut self) -> Option<Sym> {
@@ -1664,6 +1568,27 @@ impl<'a> Parser<'a> {
                     self.eat(b'M');
                     continue;
                 }
+                Some(b'1'..=b'9') => {
+                    // Keep a run of source names in locals. Returning an `Option<Sym>` for each one
+                    // goes through memory and stalls on store forwarding.
+                    let mut start = so_far.map(|scope| self.d.materialize_tail(scope).start);
+                    loop {
+                        if start.is_some() {
+                            self.d.append(b"::");
+                        }
+                        let (base_start, base_end) = self.parse_source_name_range()?;
+                        let mut name = Sym::span(base_start, base_end);
+                        if self.peek() == Some(b'B') {
+                            name.end = self.parse_abi_tags(name)?.end;
+                        }
+                        name.start = *start.get_or_insert(base_start);
+                        if !matches!(self.peek(), Some(b'1'..=b'9')) {
+                            so_far = Some(name);
+                            break;
+                        }
+                        self.d.push_sub(name);
+                    }
+                }
                 _ => {
                     so_far = Some(self.parse_unqualified(so_far)?);
                 }
@@ -1854,6 +1779,7 @@ impl<'a> Parser<'a> {
         Some((start, self.d.buf.len() as u32))
     }
 
+    #[inline(always)]
     fn parse_template_arg(&mut self) -> Option<Sym> {
         let sym = match self.peek() {
             Some(b'X') => self.parse_expression_template_arg()?,
@@ -1913,6 +1839,9 @@ impl<'a> Parser<'a> {
     }
 
     /// `<type> ::= Dp <type>`. Reprint the pattern once per pack element.
+    ///
+    /// The first element's pass also finds the pack length. A separate trial pass would double
+    /// the work at every level of nesting.
     fn parse_pack_expansion(&mut self) -> Option<Sym> {
         self.pos += 2;
         let pattern = self.pos;
@@ -1920,96 +1849,54 @@ impl<'a> Parser<'a> {
         let outer_index = self.d.pack_index;
         let outer_record = self.d.record_subs;
         let outer_len = self.d.expand_len;
+        let outer_edit = self.d.lowest_edit;
 
-        let snap = self.d.snapshot();
-        self.d.expand_len = None;
+        let start = self.d.buf.len() as u32;
+        let side_base = self.d.side.len();
+        let packs_base = self.d.packs.len();
         self.d.expanding = true;
         self.d.pack_index = 0;
-        self.d.record_subs = false;
-        let trial = self.parse_type();
-        let discovered = self.d.expand_len;
-        self.d.restore(snap);
-        self.pos = pattern;
-        trial?;
+        self.d.expand_len = None;
+        self.d.lowest_edit = u32::MAX;
+        let first = self.parse_type()?;
 
-        let sym = if let Some(len) = discovered {
-            if len == 0 {
-                self.consume_empty_expansion(pattern)?
-            } else {
-                self.expand_pack(pattern, len)?
+        let sym = match self.d.expand_len {
+            None if self.d.in_arg_pack || first.empty_pack => first,
+            None => self.d.append_suffix(first, "..."),
+            Some(0) => {
+                if self.d.lowest_edit < start {
+                    return None;
+                }
+                self.d.truncate(start);
+                self.d.side.truncate(side_base);
+                self.d.packs.truncate(packs_base);
+                // Drop the substitutions that named the discarded text.
+                self.d
+                    .subs
+                    .retain(|sym| sym_within(*sym, start as usize, side_base));
+                Sym::blank(start)
             }
-        } else {
-            let inner = self.parse_type()?;
-            if self.d.in_arg_pack || inner.empty_pack {
-                inner
-            } else {
-                self.d.append_suffix(inner, "...")
+            Some(len) => {
+                self.d.place_at_cursor(first, start)?;
+                self.d.record_subs = false;
+                for index in 1..len {
+                    self.d.append(b", ");
+                    self.pos = pattern;
+                    self.d.pack_index = index;
+                    self.d.expand_len = None;
+                    let cursor = self.d.buf.len() as u32;
+                    let sym = self.parse_type()?;
+                    self.d.place_at_cursor(sym, cursor)?;
+                }
+                Sym::span(start, self.d.buf.len() as u32)
             }
         };
         self.d.expanding = outer_expanding;
         self.d.pack_index = outer_index;
         self.d.record_subs = outer_record;
         self.d.expand_len = outer_len;
+        self.d.lowest_edit = self.d.lowest_edit.min(outer_edit);
         Some(sym)
-    }
-
-    fn expand_pack(&mut self, pattern: usize, len: usize) -> Option<Sym> {
-        let allow_subs = self.d.record_subs;
-        let start = self.d.buf.len() as u32;
-        for index in 0..len {
-            if index > 0 {
-                self.d.append(b", ");
-            }
-            self.pos = pattern;
-            self.d.expanding = true;
-            self.d.pack_index = index;
-            self.d.expand_len = None;
-            self.d.record_subs = allow_subs && index == 0;
-            let cursor = self.d.buf.len() as u32;
-            let sym = self.parse_type()?;
-            self.d.place_at_cursor(sym, cursor)?;
-        }
-        self.d.record_subs = allow_subs;
-        self.d.expanding = false;
-        Some(Sym::span(start, self.d.buf.len() as u32))
-    }
-
-    /// Parse the pattern so the cursor advances, then drop the text an empty pack prints.
-    fn consume_empty_expansion(&mut self, pattern: usize) -> Option<Sym> {
-        self.pos = pattern;
-        let snap = self.d.snapshot();
-        let base = self.d.buf.len();
-        let subs_base = self.d.subs.len();
-        let side_base = self.d.side.len();
-        let packs_base = self.d.packs.len();
-        self.d.edit_base = base as u32;
-        self.d.prefix_dirty = false;
-        self.d.expanding = true;
-        self.d.pack_index = 0;
-        self.d.expand_len = None;
-        let parsed = self.parse_type();
-        let dirty = self.d.prefix_dirty;
-        if parsed.is_none() || dirty {
-            self.d.restore(snap);
-            self.pos = pattern;
-            return None;
-        }
-        self.d.edit_base = 0;
-        self.d.prefix_dirty = false;
-        self.d.expanding = false;
-        self.d.buf.truncate(base);
-        self.d.side.truncate(side_base);
-        self.d.packs.truncate(packs_base);
-        if self.d.subs.len() > subs_base {
-            let kept: Vec<Sym> = self.d.subs[subs_base..]
-                .iter()
-                .copied()
-                .filter(|sym| sym_within(*sym, base, side_base))
-                .collect();
-            self.d.subs.truncate(subs_base);
-            self.d.subs.extend(kept);
-        }
-        Some(Sym::blank(base as u32))
     }
 
     fn parse_lambda(&mut self) -> Option<Sym> {
@@ -3139,6 +3026,12 @@ mod tests {
         let name = format!("_Z1fI{}i{}Evv", "J".repeat(depth), "E".repeat(depth));
         assert!(demangler.demangle(&name).is_none());
         expect("_Z1fIJiEEvv", "f<int>");
+    }
+
+    #[test]
+    fn nested_pack_expansions_are_not_exponential() {
+        let name = format!("_Z1fI{}iEvv", "Dp".repeat(100));
+        expect(&name, &format!("f<int{}>", "...".repeat(100)));
     }
 
     #[test]
