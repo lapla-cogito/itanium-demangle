@@ -29,9 +29,10 @@ pub struct Demangler {
     expand_len: Option<usize>,
     /// Record substitutions. Later copies of a pack pattern leave this off.
     record_subs: bool,
-    /// `insert`/`retarget` before this offset sets `prefix_dirty`. Zero disables the check.
-    edit_base: u32,
-    prefix_dirty: bool,
+    /// Lowest offset that `insert_at`, `retarget`, and the like have touched.
+    ///
+    /// An empty pack expansion drops its text, which is only safe if the text before it is intact.
+    lowest_edit: u32,
     /// Inside a lambda signature. `T_` there is that lambda's `auto`.
     in_lambda_sig: bool,
     /// Local names and expression literals print parameter lists.
@@ -242,29 +243,6 @@ impl Sym {
     }
 }
 
-struct Snapshot {
-    buf: Vec<u8>,
-    side: Vec<u8>,
-    scratch: Vec<u8>,
-    subs: Vec<Sym>,
-    packs: Vec<Vec<Sym>>,
-    template_params: Vec<Vec<Sym>>,
-    template_levels: usize,
-    depth: u32,
-    in_arg_pack: bool,
-    expanding: bool,
-    pack_index: usize,
-    expand_len: Option<usize>,
-    record_subs: bool,
-    edit_base: u32,
-    prefix_dirty: bool,
-    in_lambda_sig: bool,
-    show_params: bool,
-    type_depth: u32,
-    defer_depth: u32,
-    legacy_plain: bool,
-}
-
 impl Default for Demangler {
     fn default() -> Self {
         Self::new()
@@ -287,8 +265,7 @@ impl Demangler {
             pack_index: 0,
             expand_len: None,
             record_subs: true,
-            edit_base: 0,
-            prefix_dirty: false,
+            lowest_edit: u32::MAX,
             in_lambda_sig: false,
             show_params: false,
             defer_depth: 0,
@@ -312,8 +289,7 @@ impl Demangler {
         self.pack_index = 0;
         self.expand_len = None;
         self.record_subs = true;
-        self.edit_base = 0;
-        self.prefix_dirty = false;
+        self.lowest_edit = u32::MAX;
         self.in_lambda_sig = false;
         self.show_params = false;
         self.defer_depth = 0;
@@ -402,57 +378,7 @@ impl Demangler {
     }
 
     fn touch_prefix(&mut self, pos: u32) {
-        if pos < self.edit_base {
-            self.prefix_dirty = true;
-        }
-    }
-
-    fn snapshot(&self) -> Snapshot {
-        Snapshot {
-            buf: self.buf.clone(),
-            side: self.side.clone(),
-            scratch: self.scratch.clone(),
-            subs: self.subs.clone(),
-            packs: self.packs.clone(),
-            template_params: self.template_params.clone(),
-            template_levels: self.template_levels,
-            depth: self.depth,
-            in_arg_pack: self.in_arg_pack,
-            expanding: self.expanding,
-            pack_index: self.pack_index,
-            expand_len: self.expand_len,
-            record_subs: self.record_subs,
-            edit_base: self.edit_base,
-            prefix_dirty: self.prefix_dirty,
-            in_lambda_sig: self.in_lambda_sig,
-            show_params: self.show_params,
-            type_depth: self.type_depth,
-            defer_depth: self.defer_depth,
-            legacy_plain: self.legacy_plain,
-        }
-    }
-
-    fn restore(&mut self, snap: Snapshot) {
-        self.buf = snap.buf;
-        self.side = snap.side;
-        self.scratch = snap.scratch;
-        self.subs = snap.subs;
-        self.packs = snap.packs;
-        self.template_params = snap.template_params;
-        self.template_levels = snap.template_levels;
-        self.depth = snap.depth;
-        self.in_arg_pack = snap.in_arg_pack;
-        self.expanding = snap.expanding;
-        self.pack_index = snap.pack_index;
-        self.expand_len = snap.expand_len;
-        self.record_subs = snap.record_subs;
-        self.edit_base = snap.edit_base;
-        self.prefix_dirty = snap.prefix_dirty;
-        self.in_lambda_sig = snap.in_lambda_sig;
-        self.show_params = snap.show_params;
-        self.type_depth = snap.type_depth;
-        self.defer_depth = snap.defer_depth;
-        self.legacy_plain = snap.legacy_plain;
+        self.lowest_edit = self.lowest_edit.min(pos);
     }
 
     fn append(&mut self, bytes: &[u8]) {
@@ -1913,6 +1839,9 @@ impl<'a> Parser<'a> {
     }
 
     /// `<type> ::= Dp <type>`. Reprint the pattern once per pack element.
+    ///
+    /// The first element's pass also finds the pack length. A separate trial pass would double
+    /// the work at every level of nesting.
     fn parse_pack_expansion(&mut self) -> Option<Sym> {
         self.pos += 2;
         let pattern = self.pos;
@@ -1920,96 +1849,54 @@ impl<'a> Parser<'a> {
         let outer_index = self.d.pack_index;
         let outer_record = self.d.record_subs;
         let outer_len = self.d.expand_len;
+        let outer_edit = self.d.lowest_edit;
 
-        let snap = self.d.snapshot();
-        self.d.expand_len = None;
+        let start = self.d.buf.len() as u32;
+        let side_base = self.d.side.len();
+        let packs_base = self.d.packs.len();
         self.d.expanding = true;
         self.d.pack_index = 0;
-        self.d.record_subs = false;
-        let trial = self.parse_type();
-        let discovered = self.d.expand_len;
-        self.d.restore(snap);
-        self.pos = pattern;
-        trial?;
+        self.d.expand_len = None;
+        self.d.lowest_edit = u32::MAX;
+        let first = self.parse_type()?;
 
-        let sym = if let Some(len) = discovered {
-            if len == 0 {
-                self.consume_empty_expansion(pattern)?
-            } else {
-                self.expand_pack(pattern, len)?
+        let sym = match self.d.expand_len {
+            None if self.d.in_arg_pack || first.empty_pack => first,
+            None => self.d.append_suffix(first, "..."),
+            Some(0) => {
+                if self.d.lowest_edit < start {
+                    return None;
+                }
+                self.d.truncate(start);
+                self.d.side.truncate(side_base);
+                self.d.packs.truncate(packs_base);
+                // Drop the substitutions that named the discarded text.
+                self.d
+                    .subs
+                    .retain(|sym| sym_within(*sym, start as usize, side_base));
+                Sym::blank(start)
             }
-        } else {
-            let inner = self.parse_type()?;
-            if self.d.in_arg_pack || inner.empty_pack {
-                inner
-            } else {
-                self.d.append_suffix(inner, "...")
+            Some(len) => {
+                self.d.place_at_cursor(first, start)?;
+                self.d.record_subs = false;
+                for index in 1..len {
+                    self.d.append(b", ");
+                    self.pos = pattern;
+                    self.d.pack_index = index;
+                    self.d.expand_len = None;
+                    let cursor = self.d.buf.len() as u32;
+                    let sym = self.parse_type()?;
+                    self.d.place_at_cursor(sym, cursor)?;
+                }
+                Sym::span(start, self.d.buf.len() as u32)
             }
         };
         self.d.expanding = outer_expanding;
         self.d.pack_index = outer_index;
         self.d.record_subs = outer_record;
         self.d.expand_len = outer_len;
+        self.d.lowest_edit = self.d.lowest_edit.min(outer_edit);
         Some(sym)
-    }
-
-    fn expand_pack(&mut self, pattern: usize, len: usize) -> Option<Sym> {
-        let allow_subs = self.d.record_subs;
-        let start = self.d.buf.len() as u32;
-        for index in 0..len {
-            if index > 0 {
-                self.d.append(b", ");
-            }
-            self.pos = pattern;
-            self.d.expanding = true;
-            self.d.pack_index = index;
-            self.d.expand_len = None;
-            self.d.record_subs = allow_subs && index == 0;
-            let cursor = self.d.buf.len() as u32;
-            let sym = self.parse_type()?;
-            self.d.place_at_cursor(sym, cursor)?;
-        }
-        self.d.record_subs = allow_subs;
-        self.d.expanding = false;
-        Some(Sym::span(start, self.d.buf.len() as u32))
-    }
-
-    /// Parse the pattern so the cursor advances, then drop the text an empty pack prints.
-    fn consume_empty_expansion(&mut self, pattern: usize) -> Option<Sym> {
-        self.pos = pattern;
-        let snap = self.d.snapshot();
-        let base = self.d.buf.len();
-        let subs_base = self.d.subs.len();
-        let side_base = self.d.side.len();
-        let packs_base = self.d.packs.len();
-        self.d.edit_base = base as u32;
-        self.d.prefix_dirty = false;
-        self.d.expanding = true;
-        self.d.pack_index = 0;
-        self.d.expand_len = None;
-        let parsed = self.parse_type();
-        let dirty = self.d.prefix_dirty;
-        if parsed.is_none() || dirty {
-            self.d.restore(snap);
-            self.pos = pattern;
-            return None;
-        }
-        self.d.edit_base = 0;
-        self.d.prefix_dirty = false;
-        self.d.expanding = false;
-        self.d.buf.truncate(base);
-        self.d.side.truncate(side_base);
-        self.d.packs.truncate(packs_base);
-        if self.d.subs.len() > subs_base {
-            let kept: Vec<Sym> = self.d.subs[subs_base..]
-                .iter()
-                .copied()
-                .filter(|sym| sym_within(*sym, base, side_base))
-                .collect();
-            self.d.subs.truncate(subs_base);
-            self.d.subs.extend(kept);
-        }
-        Some(Sym::blank(base as u32))
     }
 
     fn parse_lambda(&mut self) -> Option<Sym> {
@@ -3139,6 +3026,12 @@ mod tests {
         let name = format!("_Z1fI{}i{}Evv", "J".repeat(depth), "E".repeat(depth));
         assert!(demangler.demangle(&name).is_none());
         expect("_Z1fIJiEEvv", "f<int>");
+    }
+
+    #[test]
+    fn nested_pack_expansions_are_not_exponential() {
+        let name = format!("_Z1fI{}iEvv", "Dp".repeat(100));
+        expect(&name, &format!("f<int{}>", "...".repeat(100)));
     }
 
     #[test]
