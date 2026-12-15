@@ -1489,6 +1489,7 @@ impl<'a> Parser<'a> {
             self.d.template_levels = base_level;
             if arg.empty_pack {
                 // Keep the parameter slot, but do not print an empty expansion.
+                self.d.detach_tail(cursor)?;
                 self.d.truncate(mark);
                 if track {
                     self.d.push_template_arg(Sym::blank(mark))?;
@@ -1537,6 +1538,7 @@ impl<'a> Parser<'a> {
             let arg = self.parse_template_arg()?;
             let arg = self.d.place_at_cursor(arg, cursor)?;
             if arg.empty_pack {
+                self.d.detach_tail(cursor)?;
                 self.d.truncate(mark);
                 continue;
             }
@@ -1648,6 +1650,7 @@ impl<'a> Parser<'a> {
                 let cursor = self.d.buf.len() as u32;
                 let ty = self.parse_type()?;
                 if ty.empty_pack {
+                    self.d.detach_tail(cursor)?;
                     self.d.truncate(mark);
                     continue;
                 }
@@ -2288,6 +2291,7 @@ impl<'a> Parser<'a> {
                     let cursor = self.d.buf.len() as u32;
                     let ty = self.parse_type()?;
                     if ty.empty_pack {
+                        self.d.detach_tail(cursor)?;
                         self.d.truncate(mark);
                         continue;
                     }
@@ -2345,6 +2349,7 @@ impl<'a> Parser<'a> {
                 let cursor = self.d.buf.len() as u32;
                 let param = self.parse_type()?;
                 if param.empty_pack {
+                    self.d.detach_tail(cursor)?;
                     self.d.truncate(mark);
                     continue;
                 }

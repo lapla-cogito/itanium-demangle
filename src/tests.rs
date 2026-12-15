@@ -236,6 +236,12 @@ fn empty_pack_expansion_keeps_substitution_numbers() {
 }
 
 #[test]
+fn unprinted_list_item_keeps_its_substitutions() {
+    // `S0_` is an empty pack. `S0_<A>` prints nothing, but `S2_` names its `A`.
+    expect("_ZZ1fIJEEvPFvDpT_S0_I1AES2_EE1x", "f<>(void (*)(A))::x");
+}
+
+#[test]
 fn literal_of_dependent_type_keeps_its_cast() {
     expect("_ZZ1fIiEv1AILT_3EEE1x", "f<int>(A<(int)3>)::x");
     expect("_ZZ1fIbEv1AILT_1EEE1x", "f<bool>(A<(bool)1>)::x");
