@@ -27,33 +27,10 @@ pub struct Demangler {
     template_levels: usize,
     /// Elements of each `J...E` argument pack, in parse order.
     packs: Vec<Vec<Sym>>,
-    depth: u32,
-    /// Inside `J...E`. An unexpanded pack expansion prints no extra `...`.
-    in_arg_pack: bool,
-    /// `Dp` is reprinting its pattern. Pack parameters resolve to `pack_index`.
-    expanding: bool,
-    pack_index: usize,
-    /// Length of the first pack referenced while `expanding`. `None` if there is none.
-    expand_len: Option<usize>,
-    /// Record substitutions. Later copies of a pack pattern leave this off.
-    record_subs: bool,
     /// Lowest offset that `insert_at`, `retarget`, and the like have touched.
     ///
     /// An empty pack expansion drops its text, which is only safe if the text before it is intact.
     lowest_edit: u32,
-    /// Inside a lambda signature. `T_` there is that lambda's `auto`.
-    in_lambda_sig: bool,
-    /// Local names and expression literals print parameter lists.
-    show_params: bool,
-    /// `parse_type` depth. A type's template arguments do not open a scope.
-    type_depth: u32,
-    /// Cv-qualifiers still to print after a parameter list.
-    defer_depth: u32,
-    /// Top-level encoding is `N` and every component so far is a plain source name.
-    ///
-    /// Rust legacy names have that shape. Tracking it here avoids a second scan of the
-    /// unparsed parameter types.
-    legacy_plain: bool,
 }
 
 /// Demangle one symbol with a thread-local [`Demangler`].
@@ -193,18 +170,7 @@ impl Demangler {
             template_params: Vec::new(),
             template_levels: 0,
             packs: Vec::new(),
-            depth: 0,
-            in_arg_pack: false,
-            expanding: false,
-            pack_index: 0,
-            expand_len: None,
-            record_subs: true,
             lowest_edit: u32::MAX,
-            in_lambda_sig: false,
-            show_params: false,
-            defer_depth: 0,
-            type_depth: 0,
-            legacy_plain: false,
         }
     }
 
@@ -217,18 +183,7 @@ impl Demangler {
         self.subs.clear();
         self.packs.clear();
         self.template_levels = 0;
-        self.depth = 0;
-        self.in_arg_pack = false;
-        self.expanding = false;
-        self.pack_index = 0;
-        self.expand_len = None;
-        self.record_subs = true;
         self.lowest_edit = u32::MAX;
-        self.in_lambda_sig = false;
-        self.show_params = false;
-        self.defer_depth = 0;
-        self.type_depth = 0;
-        self.legacy_plain = false;
 
         let input = symbol.as_bytes();
         let pos = if input.starts_with(b"_Z") {
@@ -238,18 +193,12 @@ impl Demangler {
         } else {
             return None;
         };
-        // Only a top-level nested name can be a Rust legacy symbol.
-        self.legacy_plain = input.get(pos) == Some(&b'N');
 
-        let mut parser = Parser {
-            d: self,
-            input,
-            pos,
-        };
+        let mut parser = Parser::new(self, input, pos);
         let mut sym = parser.parse_encoding()?;
         let end_pos = parser.pos;
         // The suffix check rules out nearly every C++ name before the full scan.
-        if parser.d.legacy_plain
+        if parser.legacy_plain
             && suffix_is_legacy(&input[end_pos..])
             && is_rust_legacy_symbol(symbol)
         {
@@ -286,37 +235,6 @@ impl Demangler {
             .get(self.template_levels.checked_sub(1)?)?
             .get(index)
             .copied()
-    }
-
-    /// Resolve `T_` / `Tn_`. While expanding `Dp`, a pack yields one element.
-    fn resolve_template_arg(&mut self, index: usize) -> Option<Sym> {
-        let sym = self.template_arg(index)?;
-        if !self.expanding || sym.pack == NO_PACK {
-            return Some(sym);
-        }
-        let pack = sym.pack as usize;
-        let len = self.packs.get(pack)?.len();
-        if self.expand_len.is_none() {
-            self.expand_len = Some(len);
-        }
-        if self.expand_len == Some(0) {
-            return Some(Sym::blank(self.buf.len() as u32));
-        }
-        self.packs.get(pack)?.get(self.pack_index).copied()
-    }
-
-    /// Returns whether `sym` was recorded.
-    fn push_sub(&mut self, sym: Sym) -> bool {
-        if !self.record_subs {
-            return false;
-        }
-        if sym.empty_pack {
-            // An empty pack has no text, but it still takes a substitution number.
-            self.subs.push(Sym::blank(0));
-        } else {
-            self.subs.push(sym);
-        }
-        true
     }
 
     fn touch_prefix(&mut self, pos: u32) {
@@ -576,16 +494,16 @@ impl Demangler {
             start + base_off + base_len,
         );
         sym.ends_with_template = false;
-        self.apply_name_qualifiers(sym)
+        self.apply_name_qualifiers(sym, true)
     }
 
     /// `const` is printed only while parameters are shown. Ref-qualifiers always are.
-    fn apply_name_qualifiers(&mut self, sym: Sym) -> Sym {
+    fn apply_name_qualifiers(&mut self, sym: Sym, show_params: bool) -> Sym {
         if !sym.cv_const && !sym.cv_volatile && !sym.cv_restrict && sym.ref_qual == 0 {
             return sym;
         }
         let sym = self.materialize_tail(sym);
-        if self.show_params {
+        if show_params {
             if sym.cv_const {
                 self.append(b" const");
             }
@@ -1029,19 +947,62 @@ struct Parser<'a> {
     d: &'a mut Demangler,
     input: &'a [u8],
     pos: usize,
+    depth: u32,
+    /// Inside `J...E`. An unexpanded pack expansion prints no extra `...`.
+    in_arg_pack: bool,
+    /// `Dp` is reprinting its pattern. Pack parameters resolve to `pack_index`.
+    expanding: bool,
+    pack_index: usize,
+    /// Length of the first pack referenced while `expanding`. `None` if there is none.
+    expand_len: Option<usize>,
+    /// Record substitutions. Later copies of a pack pattern leave this off.
+    record_subs: bool,
+    /// Inside a lambda signature. `T_` there is that lambda's `auto`.
+    in_lambda_sig: bool,
+    /// Local names and expression literals print parameter lists.
+    show_params: bool,
+    /// `parse_type` depth. A type's template arguments do not open a scope.
+    type_depth: u32,
+    /// Cv-qualifiers still to print after a parameter list.
+    defer_depth: u32,
+    /// Top-level encoding is `N` and every component so far is a plain source name.
+    ///
+    /// Rust legacy names have that shape. Tracking it here avoids a second scan of the
+    /// unparsed parameter types.
+    legacy_plain: bool,
 }
 
 impl<'a> Parser<'a> {
+    fn new(d: &'a mut Demangler, input: &'a [u8], pos: usize) -> Self {
+        Self {
+            d,
+            input,
+            pos,
+            depth: 0,
+            in_arg_pack: false,
+            expanding: false,
+            pack_index: 0,
+            expand_len: None,
+            record_subs: true,
+            in_lambda_sig: false,
+            show_params: false,
+            type_depth: 0,
+            defer_depth: 0,
+            // Only a top-level nested name can be a Rust legacy symbol.
+            legacy_plain: input.get(pos) == Some(&b'N'),
+        }
+    }
+
     fn enter(&mut self) -> Option<()> {
-        if self.d.depth >= MAX_DEPTH {
+        if self.depth >= MAX_DEPTH {
             return None;
         }
-        self.d.depth += 1;
+        self.depth += 1;
         Some(())
     }
 
     fn leave(&mut self) {
-        self.d.depth -= 1;
+        self.depth -= 1;
     }
 
     fn peek(&self) -> Option<u8> {
@@ -1234,10 +1195,10 @@ impl<'a> Parser<'a> {
             self.parse_local_name()
         } else {
             // An unscoped name's template arguments are not the encoding's qualifiers.
-            let saved = self.d.defer_depth;
-            self.d.defer_depth = 0;
+            let saved = self.defer_depth;
+            self.defer_depth = 0;
             let parsed = self.parse_unscoped_name();
-            self.d.defer_depth = saved;
+            self.defer_depth = saved;
             parsed
         };
         self.leave();
@@ -1259,7 +1220,7 @@ impl<'a> Parser<'a> {
 
         if self.peek() == Some(b'I') {
             if !is_subst {
-                self.d.push_sub(name);
+                self.push_sub(name);
             }
             let (args_start, args_end) = self.parse_template_args(true)?;
             name = self.d.attach_template_args(name, args_start, args_end);
@@ -1271,9 +1232,9 @@ impl<'a> Parser<'a> {
 
     fn parse_nested_name(&mut self) -> Option<Sym> {
         self.eat(b'N')?;
-        let defer_this = self.d.defer_depth > 0;
+        let defer_this = self.defer_depth > 0;
         if defer_this {
-            self.d.defer_depth -= 1;
+            self.defer_depth -= 1;
         }
         let mut cv_const = false;
         let mut cv_volatile = false;
@@ -1281,7 +1242,7 @@ impl<'a> Parser<'a> {
         let mut ref_qual = 0u8;
         if self.eat(b'H').is_some() {
             // `H` is not a source-name length, so this cannot be a Rust legacy symbol.
-            self.d.legacy_plain = false;
+            self.legacy_plain = false;
         } else {
             if self.eat(b'r').is_some() {
                 cv_restrict = true;
@@ -1298,7 +1259,7 @@ impl<'a> Parser<'a> {
                 ref_qual = 2;
             }
             if cv_restrict || cv_volatile || cv_const || ref_qual != 0 {
-                self.d.legacy_plain = false;
+                self.legacy_plain = false;
             }
         }
 
@@ -1310,21 +1271,21 @@ impl<'a> Parser<'a> {
             }
             match self.peek() {
                 Some(b'T') => {
-                    self.d.legacy_plain = false;
+                    self.legacy_plain = false;
                     if so_far.is_some() {
                         return None;
                     }
                     so_far = Some(self.parse_template_param()?);
                 }
                 Some(b'I') => {
-                    self.d.legacy_plain = false;
+                    self.legacy_plain = false;
                     let prefix = so_far?;
                     let (args_start, args_end) = self.parse_template_args(true)?;
                     so_far = Some(self.d.attach_template_args(prefix, args_start, args_end));
                 }
                 Some(b'D') if matches!(self.peek_at(1), Some(b't' | b'T')) => return None,
                 Some(b'S') => {
-                    self.d.legacy_plain = false;
+                    self.legacy_plain = false;
                     let subst = if self.starts_with(b"St") {
                         self.pos += 2;
                         self.d.push_str("std")
@@ -1357,16 +1318,16 @@ impl<'a> Parser<'a> {
                             so_far = Some(name);
                             break;
                         }
-                        self.d.push_sub(name);
+                        self.push_sub(name);
                     }
                 }
                 _ => {
                     so_far = Some(self.parse_unqualified(so_far)?);
                 }
             }
-            pushed_last = self.d.push_sub(so_far?);
+            pushed_last = self.push_sub(so_far?);
             if self.eat(b'M').is_some() {
-                self.d.legacy_plain = false;
+                self.legacy_plain = false;
             }
         }
 
@@ -1381,18 +1342,18 @@ impl<'a> Parser<'a> {
         if defer_this || (ref_qual == 0 && !cv_const && !cv_volatile && !cv_restrict) {
             Some(name)
         } else {
-            Some(self.d.apply_name_qualifiers(name))
+            Some(self.d.apply_name_qualifiers(name, self.show_params))
         }
     }
 
     fn parse_unqualified(&mut self, scope: Option<Sym>) -> Option<Sym> {
         if self.peek() == Some(b'L') && matches!(self.peek_at(1), Some(b'0'..=b'9')) {
             // The legacy scan does not skip this `L`.
-            self.d.legacy_plain = false;
+            self.legacy_plain = false;
             self.pos += 1;
         }
-        if self.d.legacy_plain && !matches!(self.peek(), Some(b'1'..=b'9')) {
-            self.d.legacy_plain = false;
+        if self.legacy_plain && !matches!(self.peek(), Some(b'1'..=b'9')) {
+            self.legacy_plain = false;
         }
 
         let mut joined = false;
@@ -1480,7 +1441,7 @@ impl<'a> Parser<'a> {
     fn parse_abi_tags(&mut self, mut name: Sym) -> Option<Sym> {
         while self.peek() == Some(b'B') && matches!(self.peek_at(1), Some(b'0'..=b'9')) {
             // `B` is not a source-name length, so this is not a Rust legacy symbol.
-            self.d.legacy_plain = false;
+            self.legacy_plain = false;
             self.pos += 1;
             name = self.d.materialize_tail(name);
             self.d.append(b"[abi:");
@@ -1497,10 +1458,10 @@ impl<'a> Parser<'a> {
     fn parse_template_args(&mut self, tag: bool) -> Option<(u32, u32)> {
         self.enter()?;
         // Argument types must not take the enclosing function's cv-qualifiers.
-        let saved = self.d.defer_depth;
-        self.d.defer_depth = 0;
+        let saved = self.defer_depth;
+        self.defer_depth = 0;
         let parsed = self.parse_template_args_inner(tag);
-        self.d.defer_depth = saved;
+        self.defer_depth = saved;
         self.leave();
         parsed
     }
@@ -1508,7 +1469,7 @@ impl<'a> Parser<'a> {
     fn parse_template_args_inner(&mut self, tag: bool) -> Option<(u32, u32)> {
         self.eat(b'I')?;
         // Only the name being encoded opens a template scope.
-        let track = tag && self.d.type_depth == 0;
+        let track = tag && self.type_depth == 0;
         if track {
             self.d.begin_template_level();
         }
@@ -1570,8 +1531,8 @@ impl<'a> Parser<'a> {
     fn parse_arg_pack_inner(&mut self) -> Option<Sym> {
         self.eat(b'J')?;
         let start = self.d.buf.len() as u32;
-        let saved = self.d.in_arg_pack;
-        self.d.in_arg_pack = true;
+        let saved = self.in_arg_pack;
+        self.in_arg_pack = true;
         let mut elements = Vec::new();
         let mut first = true;
         while self.peek() != Some(b'E') {
@@ -1581,11 +1542,11 @@ impl<'a> Parser<'a> {
             }
             let cursor = self.d.buf.len() as u32;
             let Some(arg) = self.parse_template_arg() else {
-                self.d.in_arg_pack = saved;
+                self.in_arg_pack = saved;
                 return None;
             };
             let Some(arg) = self.d.place_at_cursor(arg, cursor) else {
-                self.d.in_arg_pack = saved;
+                self.in_arg_pack = saved;
                 return None;
             };
             if arg.empty_pack {
@@ -1593,13 +1554,13 @@ impl<'a> Parser<'a> {
                 continue;
             }
             if arg.end as usize != self.d.buf.len() {
-                self.d.in_arg_pack = saved;
+                self.in_arg_pack = saved;
                 return None;
             }
             first = false;
             elements.push(arg);
         }
-        self.d.in_arg_pack = saved;
+        self.in_arg_pack = saved;
         self.eat(b'E')?;
         let pack_id = u32::try_from(self.d.packs.len()).ok()?;
         self.d.packs.push(elements);
@@ -1615,21 +1576,21 @@ impl<'a> Parser<'a> {
     fn parse_pack_expansion(&mut self) -> Option<Sym> {
         self.pos += 2;
         let pattern = self.pos;
-        let outer_expanding = self.d.expanding;
-        let outer_index = self.d.pack_index;
-        let outer_record = self.d.record_subs;
-        let outer_len = self.d.expand_len;
+        let outer_expanding = self.expanding;
+        let outer_index = self.pack_index;
+        let outer_record = self.record_subs;
+        let outer_len = self.expand_len;
         let outer_edit = self.d.lowest_edit;
 
         let start = self.d.buf.len() as u32;
-        self.d.expanding = true;
-        self.d.pack_index = 0;
-        self.d.expand_len = None;
+        self.expanding = true;
+        self.pack_index = 0;
+        self.expand_len = None;
         self.d.lowest_edit = u32::MAX;
         let first = self.parse_type()?;
 
-        let sym = match self.d.expand_len {
-            None if self.d.in_arg_pack || first.empty_pack => first,
+        let sym = match self.expand_len {
+            None if self.in_arg_pack || first.empty_pack => first,
             None => self.d.append_suffix(first, "..."),
             Some(0) => {
                 if self.d.lowest_edit < start {
@@ -1650,12 +1611,12 @@ impl<'a> Parser<'a> {
             }
             Some(len) => {
                 self.d.place_at_cursor(first, start)?;
-                self.d.record_subs = false;
+                self.record_subs = false;
                 for index in 1..len {
                     self.d.append(b", ");
                     self.pos = pattern;
-                    self.d.pack_index = index;
-                    self.d.expand_len = None;
+                    self.pack_index = index;
+                    self.expand_len = None;
                     let cursor = self.d.buf.len() as u32;
                     let sym = self.parse_type()?;
                     self.d.place_at_cursor(sym, cursor)?;
@@ -1663,10 +1624,10 @@ impl<'a> Parser<'a> {
                 Sym::span(start, self.d.buf.len() as u32)
             }
         };
-        self.d.expanding = outer_expanding;
-        self.d.pack_index = outer_index;
-        self.d.record_subs = outer_record;
-        self.d.expand_len = outer_len;
+        self.expanding = outer_expanding;
+        self.pack_index = outer_index;
+        self.record_subs = outer_record;
+        self.expand_len = outer_len;
         self.d.lowest_edit = self.d.lowest_edit.min(outer_edit);
         Some(sym)
     }
@@ -1675,13 +1636,13 @@ impl<'a> Parser<'a> {
         self.pos += 2;
         let start = self.d.buf.len() as u32;
         self.d.append(b"{lambda(");
-        let saved_depth = self.d.defer_depth;
-        self.d.defer_depth = 0;
-        let saved_lambda = self.d.in_lambda_sig;
-        self.d.in_lambda_sig = true;
+        let saved_depth = self.defer_depth;
+        self.defer_depth = 0;
+        let saved_lambda = self.in_lambda_sig;
+        self.in_lambda_sig = true;
         let params = self.parse_lambda_params();
-        self.d.in_lambda_sig = saved_lambda;
-        self.d.defer_depth = saved_depth;
+        self.in_lambda_sig = saved_lambda;
+        self.defer_depth = saved_depth;
         params?;
         let number = if matches!(self.peek(), Some(b'0'..=b'9')) {
             Some(self.parse_number()?)
@@ -1733,10 +1694,10 @@ impl<'a> Parser<'a> {
     /// omits parameter lists.
     fn parse_encoding_with_params(&mut self) -> Option<Sym> {
         // This encoding's template parameters stay in scope when the name is used as a type.
-        let saved_types = self.d.type_depth;
-        self.d.type_depth = 0;
+        let saved_types = self.type_depth;
+        self.type_depth = 0;
         let parsed = self.parse_encoding_body();
-        self.d.type_depth = saved_types;
+        self.type_depth = saved_types;
         parsed
     }
 
@@ -1744,28 +1705,28 @@ impl<'a> Parser<'a> {
         if matches!(self.peek(), Some(b'T' | b'G')) {
             return self.parse_special_name();
         }
-        self.d.defer_depth += 1;
-        let seen = self.d.defer_depth;
+        self.defer_depth += 1;
+        let seen = self.defer_depth;
         let name = self.parse_name();
-        if self.d.defer_depth == seen {
-            self.d.defer_depth -= 1;
+        if self.defer_depth == seen {
+            self.defer_depth -= 1;
         }
         let name = name?;
         if self.at_encoding_end() {
-            return Some(self.d.apply_name_qualifiers(name));
+            return Some(self.d.apply_name_qualifiers(name, self.show_params));
         }
         if name.ends_with_template && !name.is_ctor {
-            let saved = self.d.defer_depth;
-            self.d.defer_depth = 0;
+            let saved = self.defer_depth;
+            self.defer_depth = 0;
             let ty = self.parse_type();
-            self.d.defer_depth = saved;
+            self.defer_depth = saved;
             ty?;
             if self.at_encoding_end() {
-                return Some(self.d.apply_name_qualifiers(name));
+                return Some(self.d.apply_name_qualifiers(name, self.show_params));
             }
         }
-        let saved = self.d.defer_depth;
-        self.d.defer_depth = 0;
+        let saved = self.defer_depth;
+        self.defer_depth = 0;
         let mut params = Vec::new();
         let parsed_params = if self.peek() == Some(b'v')
             && matches!(self.peek_at(1), None | Some(b'E' | b'.' | b'_'))
@@ -1786,17 +1747,17 @@ impl<'a> Parser<'a> {
             }
             ok
         };
-        self.d.defer_depth = saved;
+        self.defer_depth = saved;
         parsed_params?;
         Some(self.d.format_params(name, &params))
     }
 
     fn parse_local_name(&mut self) -> Option<Sym> {
         self.eat(b'Z')?;
-        let saved = self.d.show_params;
-        self.d.show_params = true;
+        let saved = self.show_params;
+        self.show_params = true;
         let parsed = self.parse_local_name_body();
-        self.d.show_params = saved;
+        self.show_params = saved;
         parsed
     }
 
@@ -1827,10 +1788,10 @@ impl<'a> Parser<'a> {
                 return None;
             }
             self.pos += 2;
-            let saved = self.d.show_params;
-            self.d.show_params = true;
+            let saved = self.show_params;
+            self.show_params = true;
             let parsed = self.parse_encoding_with_params();
-            self.d.show_params = saved;
+            self.show_params = saved;
             let sym = parsed?;
             self.eat(b'E')?;
             return Some(sym);
@@ -1863,10 +1824,41 @@ impl<'a> Parser<'a> {
             index
         };
         // Itanium mangles `auto` in a lambda parameter list as a template parameter.
-        if self.d.in_lambda_sig {
+        if self.in_lambda_sig {
             return Some(self.d.push_str("auto"));
         }
-        self.d.resolve_template_arg(index)
+        self.resolve_template_arg(index)
+    }
+
+    /// Resolve `T_` / `Tn_`. While expanding `Dp`, a pack yields one element.
+    fn resolve_template_arg(&mut self, index: usize) -> Option<Sym> {
+        let sym = self.d.template_arg(index)?;
+        if !self.expanding || sym.pack == NO_PACK {
+            return Some(sym);
+        }
+        let pack = sym.pack as usize;
+        let len = self.d.packs.get(pack)?.len();
+        if self.expand_len.is_none() {
+            self.expand_len = Some(len);
+        }
+        if self.expand_len == Some(0) {
+            return Some(Sym::blank(self.d.buf.len() as u32));
+        }
+        self.d.packs.get(pack)?.get(self.pack_index).copied()
+    }
+
+    /// Returns whether `sym` was recorded.
+    fn push_sub(&mut self, sym: Sym) -> bool {
+        if !self.record_subs {
+            return false;
+        }
+        if sym.empty_pack {
+            // An empty pack has no text, but it still takes a substitution number.
+            self.d.subs.push(Sym::blank(0));
+        } else {
+            self.d.subs.push(sym);
+        }
+        true
     }
 
     fn parse_substitution(&mut self) -> Option<Sym> {
@@ -1903,9 +1895,9 @@ impl<'a> Parser<'a> {
 
     fn parse_type(&mut self) -> Option<Sym> {
         self.enter()?;
-        self.d.type_depth += 1;
+        self.type_depth += 1;
         let parsed = self.parse_type_inner();
-        self.d.type_depth -= 1;
+        self.type_depth -= 1;
         self.leave();
         parsed
     }
@@ -2002,12 +1994,12 @@ impl<'a> Parser<'a> {
             }
             b'D' if self.peek_at(1) == Some(b'p') => {
                 let sym = self.parse_pack_expansion()?;
-                self.d.push_sub(sym);
+                self.push_sub(sym);
                 Some(sym)
             }
             b'D' if self.function_prefix() => {
                 let sym = self.parse_prefixed_function(false, false, false)?;
-                self.d.push_sub(sym);
+                self.push_sub(sym);
                 Some(sym)
             }
             b'D' => self.parse_d_type(),
@@ -2017,17 +2009,17 @@ impl<'a> Parser<'a> {
                 if self.peek() == Some(b'I') {
                     return None;
                 }
-                self.d.push_sub(name);
+                self.push_sub(name);
                 Some(name)
             }
             b'A' => {
                 let sym = self.parse_array_type()?;
-                self.d.push_sub(sym);
+                self.push_sub(sym);
                 Some(sym)
             }
             b'F' => {
                 let sym = self.parse_prefixed_function(false, false, false)?;
-                self.d.push_sub(sym);
+                self.push_sub(sym);
                 Some(sym)
             }
             b'M' => {
@@ -2035,28 +2027,28 @@ impl<'a> Parser<'a> {
                 let class_ty = self.parse_type()?;
                 let member = self.parse_type()?;
                 let sym = self.d.wrap_member_pointer(class_ty, member)?;
-                self.d.push_sub(sym);
+                self.push_sub(sym);
                 Some(sym)
             }
             b'P' => {
                 self.pos += 1;
                 let inner = self.parse_type()?;
                 let sym = self.d.wrap_pointer(inner, b'*')?;
-                self.d.push_sub(sym);
+                self.push_sub(sym);
                 Some(sym)
             }
             b'R' => {
                 self.pos += 1;
                 let inner = self.parse_type()?;
                 let sym = self.d.wrap_pointer(inner, b'&')?;
-                self.d.push_sub(sym);
+                self.push_sub(sym);
                 Some(sym)
             }
             b'O' => {
                 self.pos += 1;
                 let inner = self.parse_type()?;
                 let sym = self.d.wrap_pointer(inner, b'O')?;
-                self.d.push_sub(sym);
+                self.push_sub(sym);
                 Some(sym)
             }
             b'K' | b'V' | b'r' | b'U' => self.parse_qualified_type(),
@@ -2066,13 +2058,13 @@ impl<'a> Parser<'a> {
                 }
                 let param = self.parse_template_param()?;
                 if self.peek() == Some(b'I') {
-                    self.d.push_sub(param);
+                    self.push_sub(param);
                     let (args_start, args_end) = self.parse_template_args(false)?;
                     let sym = self.d.attach_template_args(param, args_start, args_end);
-                    self.d.push_sub(sym);
+                    self.push_sub(sym);
                     Some(sym)
                 } else {
-                    self.d.push_sub(param);
+                    self.push_sub(param);
                     Some(param)
                 }
             }
@@ -2087,22 +2079,22 @@ impl<'a> Parser<'a> {
                 };
                 if self.peek() == Some(b'I') {
                     if !is_subst {
-                        self.d.push_sub(name);
+                        self.push_sub(name);
                     }
                     let (args_start, args_end) = self.parse_template_args(false)?;
                     let sym = self.d.attach_template_args(name, args_start, args_end);
-                    self.d.push_sub(sym);
+                    self.push_sub(sym);
                     Some(sym)
                 } else if is_subst {
                     Some(name)
                 } else {
-                    self.d.push_sub(name);
+                    self.push_sub(name);
                     Some(name)
                 }
             }
             _ => {
                 let name = self.parse_name()?;
-                self.d.push_sub(name);
+                self.push_sub(name);
                 Some(name)
             }
         }
@@ -2147,7 +2139,7 @@ impl<'a> Parser<'a> {
         }
         if self.function_prefix() {
             let sym = self.parse_prefixed_function(const_qual, volatile_qual, restrict_qual)?;
-            self.d.push_sub(sym);
+            self.push_sub(sym);
             return Some(sym);
         }
         let inner = self.parse_type()?;
@@ -2163,7 +2155,7 @@ impl<'a> Parser<'a> {
             (false, false, false) => return None,
         };
         let sym = self.d.wrap_cv(inner, text)?;
-        self.d.push_sub(sym);
+        self.push_sub(sym);
         Some(sym)
     }
 
@@ -2181,7 +2173,7 @@ impl<'a> Parser<'a> {
             return None;
         };
         let sym = self.prefixed(kind, true)?;
-        self.d.push_sub(sym);
+        self.push_sub(sym);
         Some(sym)
     }
 
