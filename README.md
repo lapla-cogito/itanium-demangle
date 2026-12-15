@@ -21,12 +21,12 @@ Measured on a ThinkPad T14s Gen 7.
 
 The input is the 49,163 unique exported Itanium names (`_Z` / `__Z`) in Ubuntu's `/usr/lib/x86_64-linux-gnu/libLLVM.so.21.1` (LLVM 21.1.8).
 
-One `Demangler` is reused for every name. `cpp_demangle` 0.5.1 is called with `no_params` and `no_return_type`. Each run demangles the whole list once.
+One `Demangler` is reused for every name. `cpp_demangle` 0.6.0 is called with `no_params` and `no_return_type`. Each run demangles the whole list once.
 
 | | Median (whole list) | Per name |
 | --- | ---: | ---: |
-| `itanium-demangle` | 6.4 ms | 131 ns |
-| `cpp_demangle` 0.5.1 | 76.9 ms | 1.56 µs |
+| `itanium-demangle` | 6.5 ms | 129 ns |
+| `cpp_demangle` 0.6.0 | 81.1 ms | 1.61 µs |
 
 One can run the Criterion benchmark locally for random subset of the libLLVM symbols:
 

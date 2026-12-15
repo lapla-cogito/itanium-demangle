@@ -9,7 +9,7 @@ readme = "README.md"
 keywords = ["demangle", "itanium"]
 
 [dev-dependencies]
-cpp_demangle = "0.5.1"
+cpp_demangle = "0.6.0"
 criterion = "0.8"
 pretty_assertions = "1.4.1"
 
