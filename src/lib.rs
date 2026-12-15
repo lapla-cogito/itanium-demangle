@@ -45,10 +45,6 @@ pub struct Demangler {
     /// Rust legacy names have that shape. Tracking it here avoids a second scan of the
     /// unparsed parameter types.
     legacy_plain: bool,
-    /// One of those source names contains `.llvm.`. The legacy scan can then truncate.
-    legacy_llvm_in_name: bool,
-    /// One of those source names contains a non-ASCII byte. Those names are not legacy Rust.
-    legacy_high_bit: bool,
 }
 
 /// Demangle one symbol with a thread-local [`Demangler`].
@@ -137,13 +133,6 @@ fn suffix_is_legacy(suffix: &[u8]) -> bool {
         Some(b'.') => suffix.iter().copied().all(is_symbol_byte),
         Some(_) => false,
     }
-}
-
-fn rejects_rust_legacy(symbol: &str, suffix: &[u8], llvm_in_name: bool, high_bit: bool) -> bool {
-    if llvm_in_name {
-        return is_rust_legacy_symbol(symbol);
-    }
-    !high_bit && suffix_is_legacy(suffix)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -274,8 +263,6 @@ struct Snapshot {
     type_depth: u32,
     defer_depth: u32,
     legacy_plain: bool,
-    legacy_llvm_in_name: bool,
-    legacy_high_bit: bool,
 }
 
 impl Default for Demangler {
@@ -307,8 +294,6 @@ impl Demangler {
             defer_depth: 0,
             type_depth: 0,
             legacy_plain: false,
-            legacy_llvm_in_name: false,
-            legacy_high_bit: false,
         }
     }
 
@@ -334,8 +319,6 @@ impl Demangler {
         self.defer_depth = 0;
         self.type_depth = 0;
         self.legacy_plain = false;
-        self.legacy_llvm_in_name = false;
-        self.legacy_high_bit = false;
 
         let input = symbol.as_bytes();
         let pos = if input.starts_with(b"_Z") {
@@ -355,10 +338,10 @@ impl Demangler {
         };
         let mut sym = parser.parse_encoding()?;
         let end_pos = parser.pos;
-        let legacy_plain = parser.d.legacy_plain;
-        let legacy_llvm = parser.d.legacy_llvm_in_name;
-        let legacy_high = parser.d.legacy_high_bit;
-        if legacy_plain && rejects_rust_legacy(symbol, &input[end_pos..], legacy_llvm, legacy_high)
+        // The suffix check rules out nearly every C++ name before the full scan.
+        if parser.d.legacy_plain
+            && suffix_is_legacy(&input[end_pos..])
+            && is_rust_legacy_symbol(symbol)
         {
             return None;
         }
@@ -446,8 +429,6 @@ impl Demangler {
             type_depth: self.type_depth,
             defer_depth: self.defer_depth,
             legacy_plain: self.legacy_plain,
-            legacy_llvm_in_name: self.legacy_llvm_in_name,
-            legacy_high_bit: self.legacy_high_bit,
         }
     }
 
@@ -472,8 +453,6 @@ impl Demangler {
         self.type_depth = snap.type_depth;
         self.defer_depth = snap.defer_depth;
         self.legacy_plain = snap.legacy_plain;
-        self.legacy_llvm_in_name = snap.legacy_llvm_in_name;
-        self.legacy_high_bit = snap.legacy_high_bit;
     }
 
     fn append(&mut self, bytes: &[u8]) {
@@ -1430,14 +1409,6 @@ impl<'a> Parser<'a> {
         let from = self.pos;
         self.pos = end;
         let ident = &self.input[from..end];
-        if self.d.legacy_plain {
-            if ident.iter().any(|byte| byte & 0x80 != 0) {
-                self.d.legacy_high_bit = true;
-            }
-            if ident.len() >= 6 && ident.windows(6).any(|window| window == b".llvm.") {
-                self.d.legacy_llvm_in_name = true;
-            }
-        }
         // GCC emits `_GLOBAL__N_…` as the source name of an anonymous namespace.
         if ident.starts_with(b"_GLOBAL__N") {
             return Some(self.d.push_str("(anonymous namespace)"));
