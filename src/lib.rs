@@ -1,10 +1,16 @@
 //! A fast Itanium C++ ABI demangler.
 
+mod legacy;
+mod operators;
+#[cfg(test)]
+mod tests;
+
+use std::num::NonZeroU32;
+
+use legacy::{is_rust_legacy_symbol, suffix_is_legacy};
+use operators::{expression_special, operator_arity, operator_symbol};
+
 const MAX_DEPTH: u32 = 128;
-/// Absent `Sym::suffix` or `Sym::group`.
-const NO_DECL: u32 = u32::MAX;
-/// Absent `Sym::pack`.
-const NO_PACK: u32 = u32::MAX;
 
 #[derive(Debug)]
 pub struct Demangler {
@@ -19,33 +25,10 @@ pub struct Demangler {
     template_levels: usize,
     /// Elements of each `J...E` argument pack, in parse order.
     packs: Vec<Vec<Sym>>,
-    depth: u32,
-    /// Inside `J...E`. An unexpanded pack expansion prints no extra `...`.
-    in_arg_pack: bool,
-    /// `Dp` is reprinting its pattern. Pack parameters resolve to `pack_index`.
-    expanding: bool,
-    pack_index: usize,
-    /// Length of the first pack referenced while `expanding`. `None` if there is none.
-    expand_len: Option<usize>,
-    /// Record substitutions. Later copies of a pack pattern leave this off.
-    record_subs: bool,
     /// Lowest offset that `insert_at`, `retarget`, and the like have touched.
     ///
     /// An empty pack expansion drops its text, which is only safe if the text before it is intact.
     lowest_edit: u32,
-    /// Inside a lambda signature. `T_` there is that lambda's `auto`.
-    in_lambda_sig: bool,
-    /// Local names and expression literals print parameter lists.
-    show_params: bool,
-    /// `parse_type` depth. A type's template arguments do not open a scope.
-    type_depth: u32,
-    /// Cv-qualifiers still to print after a parameter list.
-    defer_depth: u32,
-    /// Top-level encoding is `N` and every component so far is a plain source name.
-    ///
-    /// Rust legacy names have that shape. Tracking it here avoids a second scan of the
-    /// unparsed parameter types.
-    legacy_plain: bool,
 }
 
 /// Demangle one symbol with a thread-local [`Demangler`].
@@ -62,184 +45,201 @@ thread_local! {
     static DEM: std::cell::RefCell<Demangler> = std::cell::RefCell::new(Demangler::new());
 }
 
-fn is_rust_legacy_symbol(mut symbol: &str) -> bool {
-    let llvm = ".llvm.";
-    if let Some(i) = symbol.find(llvm) {
-        let candidate = &symbol[i + llvm.len()..];
-        if candidate
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'A'..=b'F' | b'@'))
-        {
-            symbol = &symbol[..i];
-        }
-    }
-    let inner = if let Some(rest) = symbol.strip_prefix("_ZN") {
-        rest
-    } else if let Some(rest) = symbol.strip_prefix("ZN") {
-        rest
-    } else if let Some(rest) = symbol.strip_prefix("__ZN") {
-        rest
-    } else {
-        return false;
-    };
-    if inner.bytes().any(|byte| byte & 0x80 != 0) {
-        return false;
-    }
-    let bytes = inner.as_bytes();
-    let Some(mut current) = bytes.first().copied() else {
-        return false;
-    };
-    let mut pos = 1;
-    while current != b'E' {
-        if !current.is_ascii_digit() {
-            return false;
-        }
-        let mut len = 0usize;
-        while current.is_ascii_digit() {
-            let Some(next) = len
-                .checked_mul(10)
-                .and_then(|len| len.checked_add((current - b'0') as usize))
-            else {
-                return false;
-            };
-            len = next;
-            let Some(next) = bytes.get(pos).copied() else {
-                return false;
-            };
-            current = next;
-            pos += 1;
-        }
-        for _ in 0..len {
-            let Some(next) = bytes.get(pos).copied() else {
-                return false;
-            };
-            current = next;
-            pos += 1;
-        }
-    }
-    let Some(suffix) = bytes.get(pos..) else {
-        return false;
-    };
-    suffix.is_empty() || (suffix[0] == b'.' && suffix.iter().copied().all(is_symbol_byte))
-}
-
-fn is_symbol_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric()
-        || matches!(byte, 0x21..=0x2F | 0x3A..=0x40 | 0x5B..=0x60 | 0x7B..=0x7E)
-}
-
-fn suffix_is_legacy(suffix: &[u8]) -> bool {
-    match suffix.first().copied() {
-        None => true,
-        Some(b'.') => suffix.iter().copied().all(is_symbol_byte),
-        Some(_) => false,
-    }
-}
-
+/// A range of output text and what is known about it.
+///
+/// Parser functions return an `Option<Sym>` at every level, so it has to fit in two registers.
+/// A larger one goes through memory and stalls on store forwarding.
 #[derive(Clone, Copy, Debug)]
 struct Sym {
     start: u32,
     end: u32,
-    base_start: u32,
-    base_end: u32,
-    /// Array or function declarator. [`NO_DECL`] if there is none.
-    suffix: u32,
-    /// `'('` of a pointer or reference group. [`NO_DECL`] if there is none.
-    group: u32,
-    ends_with_template: bool,
-    /// Constructor, destructor, or conversion operator. No return type follows.
-    is_ctor: bool,
-    cv_const: bool,
-    cv_volatile: bool,
-    cv_restrict: bool,
-    /// `0`, `1` for `&`, or `2` for `&&`.
-    ref_qual: u8,
-    /// Ranges name bytes in `Demangler::side` rather than the output buffer.
-    side: bool,
-    /// Index into `Demangler::packs` when this text is one template argument pack.
-    pack: u32,
-    /// Pack expansion that produced no elements. List printers skip it.
-    empty_pack: bool,
+    /// Meaning depends on the kind in `bits`. Positions are relative to `start`.
+    extra: u32,
+    /// Flags, one kind, and the length of a [`NAMED`] base.
+    bits: NonZeroU32,
 }
+
+const _: () = assert!(size_of::<Option<Sym>>() == 16);
+
+/// The base name is the whole text.
+const PLAIN: u32 = 1;
+/// The base name starts at `extra`. A constructor repeats it.
+const NAMED: u32 = 2;
+/// An array or function declarator starts at `extra`.
+const SUFFIX: u32 = 3;
+/// The `(` of a pointer or reference group is at `extra`.
+const GROUP: u32 = 4;
+/// One template argument pack. `extra` is its index in `Demangler::packs`.
+const PACK: u32 = 5;
+const KIND: u32 = 7;
+
+/// The range is in `Demangler::side` rather than the output buffer.
+const SIDE: u32 = 1 << 3;
+/// Pack expansion that produced no elements. List printers skip it.
+const EMPTY_PACK: u32 = 1 << 4;
+/// The name ends with template arguments.
+const TEMPLATE: u32 = 1 << 5;
+/// Constructor, destructor, or conversion operator. No return type follows.
+const CTOR: u32 = 1 << 6;
+const CONST: u32 = 1 << 7;
+const VOLATILE: u32 = 1 << 8;
+const RESTRICT: u32 = 1 << 9;
+const LVALUE_REF: u32 = 1 << 10;
+const RVALUE_REF: u32 = 1 << 11;
+const QUALIFIERS: u32 = CONST | VOLATILE | RESTRICT | LVALUE_REF | RVALUE_REF;
+
+const BASE_LEN_SHIFT: u32 = 12;
+/// Stands for every base name too long to record. Its constructors are not demangled.
+const BASE_LEN_MAX: u32 = u32::MAX >> BASE_LEN_SHIFT;
 
 impl Sym {
     fn span(start: u32, end: u32) -> Self {
         Self {
             start,
             end,
-            base_start: start,
-            base_end: end,
-            suffix: NO_DECL,
-            group: NO_DECL,
-            ends_with_template: false,
-            is_ctor: false,
-            cv_const: false,
-            cv_volatile: false,
-            cv_restrict: false,
-            ref_qual: 0,
-            side: false,
-            pack: NO_PACK,
-            empty_pack: false,
+            extra: 0,
+            bits: NonZeroU32::new(PLAIN).unwrap(),
         }
+    }
+
+    fn named(start: u32, end: u32, base_start: u32, base_end: u32) -> Self {
+        let mut sym = Self::span(start, end);
+        sym.set_base(base_start - start, base_end - base_start);
+        sym
     }
 
     fn blank(at: u32) -> Self {
-        Self {
-            empty_pack: true,
-            ..Self::span(at, at)
+        Self::span(at, at).with(EMPTY_PACK)
+    }
+
+    fn is(self, flag: u32) -> bool {
+        self.bits.get() & flag != 0
+    }
+
+    fn with(mut self, flags: u32) -> Self {
+        self.bits |= flags;
+        self
+    }
+
+    fn without(mut self, flags: u32) -> Self {
+        // The kind is never zero, and no caller clears it.
+        self.bits = NonZeroU32::new(self.bits.get() & !flags).unwrap_or(self.bits);
+        self
+    }
+
+    fn kind(self) -> u32 {
+        self.bits.get() & KIND
+    }
+
+    fn set_kind(&mut self, kind: u32, extra: u32) {
+        let flags = self.bits.get() & ((1 << BASE_LEN_SHIFT) - 1) & !KIND;
+        self.bits = NonZeroU32::new(flags | kind).unwrap_or(self.bits);
+        self.extra = extra;
+    }
+
+    fn set_base(&mut self, offset: u32, len: u32) {
+        self.set_kind(NAMED, offset);
+        self.bits |= len.min(BASE_LEN_MAX) << BASE_LEN_SHIFT;
+    }
+
+    /// Offset and length of the base name.
+    fn base(self) -> (u32, u32) {
+        if self.kind() == NAMED {
+            (self.extra, self.bits.get() >> BASE_LEN_SHIFT)
+        } else {
+            (0, self.end - self.start)
         }
     }
 
+    /// Position of an array or function declarator that has no pointer group.
+    fn suffix(self) -> Option<u32> {
+        (self.kind() == SUFFIX).then(|| self.start + self.extra)
+    }
+
+    fn group(self) -> Option<u32> {
+        (self.kind() == GROUP).then(|| self.start + self.extra)
+    }
+
+    fn is_declarator(self) -> bool {
+        matches!(self.kind(), SUFFIX | GROUP)
+    }
+
+    fn with_suffix(mut self, at: u32) -> Self {
+        self.set_kind(SUFFIX, at - self.start);
+        self
+    }
+
+    fn with_group(mut self, at: u32) -> Self {
+        self.set_kind(GROUP, at - self.start);
+        self
+    }
+
+    fn pack(self) -> Option<usize> {
+        (self.kind() == PACK).then_some(self.extra as usize)
+    }
+
+    /// Move the end. The base name stays what it was.
     fn set_end(mut self, new_end: u32) -> Self {
+        if self.kind() == PLAIN {
+            self.set_base(0, self.end - self.start);
+        }
         self.end = new_end;
         self
     }
 
-    fn relocate(self, new_start: u32) -> Self {
-        let delta = new_start as i64 - self.start as i64;
-        let shift = |idx: u32| {
-            if idx == NO_DECL {
-                idx
-            } else {
-                (idx as i64 + delta) as u32
+    fn relocate(mut self, new_start: u32) -> Self {
+        self.end = new_start + (self.end - self.start);
+        self.start = new_start;
+        self
+    }
+
+    /// Account for `amount` bytes inserted at `pos`.
+    fn shift(&mut self, pos: u32, amount: u32) {
+        if self.end <= pos {
+            return;
+        }
+        self.end += amount;
+        if self.start >= pos {
+            self.start += amount;
+            return;
+        }
+        let at = self.start + self.extra;
+        match self.kind() {
+            NAMED => {
+                let (offset, len) = self.base();
+                if at >= pos {
+                    self.extra += amount;
+                } else if at + len > pos {
+                    self.set_base(offset, len + amount);
+                }
             }
-        };
-        Self {
-            start: new_start,
-            end: shift(self.end),
-            base_start: shift(self.base_start),
-            base_end: shift(self.base_end),
-            suffix: shift(self.suffix),
-            group: shift(self.group),
-            ..self
+            SUFFIX | GROUP if at >= pos => self.extra += amount,
+            _ => {}
         }
     }
 
-    /// Rebuild this symbol as a name. Declarator holes are cleared; qualifier flags stay.
-    fn as_name(self, start: u32, end: u32, base_start: u32, base_end: u32) -> Self {
-        Self {
-            start,
-            end,
-            base_start,
-            base_end,
-            suffix: NO_DECL,
-            group: NO_DECL,
-            side: false,
-            ..self
+    fn shifted(mut self, pos: u32, amount: u32) -> Self {
+        self.shift(pos, amount);
+        self
+    }
+
+    /// Account for `amount` bytes inserted at the start that belong to this symbol.
+    fn prefixed(self, amount: u32) -> Self {
+        let mut sym = self.set_end(self.end + amount);
+        if sym.kind() != PACK {
+            sym.extra += amount;
         }
+        sym
     }
 
-    fn with_template(mut self) -> Self {
-        self.ends_with_template = true;
-        self
-    }
-
-    fn clear_qualifiers(mut self) -> Self {
-        self.cv_const = false;
-        self.cv_volatile = false;
-        self.cv_restrict = false;
-        self.ref_qual = 0;
-        self
+    /// Rebuild this symbol as a name in the output buffer, with its own text now at `text_at`.
+    fn as_name(self, start: u32, end: u32, text_at: u32) -> Self {
+        let (offset, len) = self.base();
+        let mut sym = self.without(SIDE);
+        sym.start = start;
+        sym.end = end;
+        sym.set_base(text_at - start + offset, len);
+        sym
     }
 }
 
@@ -259,18 +259,7 @@ impl Demangler {
             template_params: Vec::new(),
             template_levels: 0,
             packs: Vec::new(),
-            depth: 0,
-            in_arg_pack: false,
-            expanding: false,
-            pack_index: 0,
-            expand_len: None,
-            record_subs: true,
             lowest_edit: u32::MAX,
-            in_lambda_sig: false,
-            show_params: false,
-            defer_depth: 0,
-            type_depth: 0,
-            legacy_plain: false,
         }
     }
 
@@ -283,18 +272,7 @@ impl Demangler {
         self.subs.clear();
         self.packs.clear();
         self.template_levels = 0;
-        self.depth = 0;
-        self.in_arg_pack = false;
-        self.expanding = false;
-        self.pack_index = 0;
-        self.expand_len = None;
-        self.record_subs = true;
         self.lowest_edit = u32::MAX;
-        self.in_lambda_sig = false;
-        self.show_params = false;
-        self.defer_depth = 0;
-        self.type_depth = 0;
-        self.legacy_plain = false;
 
         let input = symbol.as_bytes();
         let pos = if input.starts_with(b"_Z") {
@@ -304,18 +282,12 @@ impl Demangler {
         } else {
             return None;
         };
-        // Only a top-level nested name can be a Rust legacy symbol.
-        self.legacy_plain = input.get(pos) == Some(&b'N');
 
-        let mut parser = Parser {
-            d: self,
-            input,
-            pos,
-        };
+        let mut parser = Parser::new(self, input, pos);
         let mut sym = parser.parse_encoding()?;
         let end_pos = parser.pos;
         // The suffix check rules out nearly every C++ name before the full scan.
-        if parser.d.legacy_plain
+        if parser.legacy_plain
             && suffix_is_legacy(&input[end_pos..])
             && is_rust_legacy_symbol(symbol)
         {
@@ -354,37 +326,6 @@ impl Demangler {
             .copied()
     }
 
-    /// Resolve `T_` / `Tn_`. While expanding `Dp`, a pack yields one element.
-    fn resolve_template_arg(&mut self, index: usize) -> Option<Sym> {
-        let sym = self.template_arg(index)?;
-        if !self.expanding || sym.pack == NO_PACK {
-            return Some(sym);
-        }
-        let pack = sym.pack as usize;
-        let len = self.packs.get(pack)?.len();
-        if self.expand_len.is_none() {
-            self.expand_len = Some(len);
-        }
-        if self.expand_len == Some(0) {
-            return Some(Sym::blank(self.buf.len() as u32));
-        }
-        self.packs.get(pack)?.get(self.pack_index).copied()
-    }
-
-    /// Returns whether `sym` was recorded.
-    fn push_sub(&mut self, sym: Sym) -> bool {
-        if !self.record_subs {
-            return false;
-        }
-        if sym.empty_pack {
-            // An empty pack has no text, but it still takes a substitution number.
-            self.subs.push(Sym::blank(0));
-        } else {
-            self.subs.push(sym);
-        }
-        true
-    }
-
     fn touch_prefix(&mut self, pos: u32) {
         self.lowest_edit = self.lowest_edit.min(pos);
     }
@@ -402,11 +343,17 @@ impl Demangler {
     }
 
     fn append_range(&mut self, sym: Sym) {
-        self.copy_bytes(sym.side, sym.start, sym.end);
+        self.copy_bytes(sym.is(SIDE), sym.start, sym.end);
     }
 
-    fn append_base(&mut self, sym: Sym) {
-        self.copy_bytes(sym.side, sym.base_start, sym.base_end);
+    fn append_base(&mut self, sym: Sym) -> Option<()> {
+        let (offset, len) = sym.base();
+        if sym.kind() == NAMED && len == BASE_LEN_MAX {
+            return None;
+        }
+        let start = sym.start + offset;
+        self.copy_bytes(sym.is(SIDE), start, start + len);
+        Some(())
     }
 
     fn copy_bytes(&mut self, side: bool, start: u32, end: u32) {
@@ -422,7 +369,7 @@ impl Demangler {
     }
 
     fn sym_bytes(&self, sym: Sym) -> &[u8] {
-        let buf = if sym.side { &self.side } else { &self.buf };
+        let buf = if sym.is(SIDE) { &self.side } else { &self.buf };
         &buf[sym.start as usize..sym.end as usize]
     }
 
@@ -436,17 +383,11 @@ impl Demangler {
         let start = self.buf.len() as u32;
         self.append(text.as_bytes());
         let end = self.buf.len() as u32;
-        Sym {
-            start,
-            end,
-            base_start: start + base_off,
-            base_end: start + base_off + base_len,
-            ..Sym::span(start, end)
-        }
+        Sym::named(start, end, start + base_off, start + base_off + base_len)
     }
 
     fn materialize_tail(&mut self, sym: Sym) -> Sym {
-        if !sym.side && sym.end as usize == self.buf.len() {
+        if !sym.is(SIDE) && sym.end as usize == self.buf.len() {
             return sym;
         }
         self.copy_to_main(sym)
@@ -455,14 +396,12 @@ impl Demangler {
     fn copy_to_main(&mut self, sym: Sym) -> Sym {
         let new_start = self.buf.len() as u32;
         self.append_range(sym);
-        let mut copied = sym.relocate(new_start);
-        copied.side = false;
-        copied
+        sym.relocate(new_start).without(SIDE)
     }
 
     /// A main-buffer tail that can be edited without rewriting a saved range.
     fn editable(&mut self, sym: Sym) -> Sym {
-        if !sym.side
+        if !sym.is(SIDE)
             && sym.end as usize == self.buf.len()
             && !self.overlaps_saved(sym.start, sym.end)
         {
@@ -478,68 +417,59 @@ impl Demangler {
     }
 
     fn overlaps_saved(&self, start: u32, end: u32) -> bool {
-        let hit = |sym: &Sym| {
-            !sym.side
-                && ((sym.start < end && sym.end > start)
-                    || (sym.base_start < end && sym.base_end > start))
-        };
-        self.subs.iter().any(hit)
-            || self.template_params[..self.template_levels]
-                .iter()
-                .any(|level| level.iter().any(hit))
-            || self.packs.iter().any(|pack| pack.iter().any(hit))
+        let hit = |sym: &Sym| !sym.is(SIDE) && sym.start < end && sym.end > start;
+        self.saved().any(hit)
+    }
+
+    /// Every symbol that a later part of the name can still refer to.
+    fn saved(&self) -> impl Iterator<Item = &Sym> {
+        self.subs
+            .iter()
+            .chain(
+                self.template_params[..self.template_levels]
+                    .iter()
+                    .flatten(),
+            )
+            .chain(self.packs.iter().flatten())
+    }
+
+    fn saved_mut(&mut self) -> impl Iterator<Item = &mut Sym> {
+        self.subs
+            .iter_mut()
+            .chain(
+                self.template_params[..self.template_levels]
+                    .iter_mut()
+                    .flatten(),
+            )
+            .chain(self.packs.iter_mut().flatten())
     }
 
     fn qualify(&mut self, scope: Sym, leaf: Sym) -> Sym {
         if scope.end == leaf.start {
             self.insert_at(leaf.start, b"::");
-            let base_off = leaf.base_start - leaf.start;
-            let base_len = leaf.base_end - leaf.base_start;
-            let text_len = leaf.end - leaf.start;
-            let leaf_start = leaf.start + 2;
-            return leaf.as_name(
-                scope.start,
-                leaf_start + text_len,
-                leaf_start + base_off,
-                leaf_start + base_off + base_len,
-            );
+            return leaf.as_name(scope.start, leaf.end + 2, leaf.start + 2);
         }
-        // The leaf is already the tail. Rewrite that tail as `scope::leaf`.
-        if leaf.end as usize == self.buf.len() {
-            let base_off = leaf.base_start - leaf.start;
-            let base_len = leaf.base_end - leaf.base_start;
+        let leaf_at_tail = leaf.end as usize == self.buf.len();
+        if leaf_at_tail {
+            // Rewrite that tail as `scope::leaf`.
             self.scratch.clear();
             self.scratch
                 .extend_from_slice(&self.buf[leaf.start as usize..leaf.end as usize]);
             self.truncate(leaf.start);
-            let start = self.buf.len() as u32;
-            let scope_len = scope.end - scope.start;
-            self.append_range(scope);
-            self.append(b"::");
-            self.append_scratch();
-            return leaf.as_name(
-                start,
-                self.buf.len() as u32,
-                start + scope_len + 2 + base_off,
-                start + scope_len + 2 + base_off + base_len,
-            );
         }
         let start = self.buf.len() as u32;
-        let scope_len = scope.end - scope.start;
-        let base_off = leaf.base_start - leaf.start;
-        let base_len = leaf.base_end - leaf.base_start;
         self.append_range(scope);
         self.append(b"::");
-        self.append_range(leaf);
-        leaf.as_name(
-            start,
-            self.buf.len() as u32,
-            start + scope_len + 2 + base_off,
-            start + scope_len + 2 + base_off + base_len,
-        )
+        let leaf_start = self.buf.len() as u32;
+        if leaf_at_tail {
+            self.append_scratch();
+        } else {
+            self.append_range(leaf);
+        }
+        leaf.as_name(start, self.buf.len() as u32, leaf_start)
     }
 
-    fn qualify_ctor(&mut self, scope: Sym, destructor: bool) -> Sym {
+    fn qualify_ctor(&mut self, scope: Sym, destructor: bool) -> Option<Sym> {
         let start = self.buf.len() as u32;
         self.append_range(scope);
         self.append(b"::");
@@ -547,16 +477,9 @@ impl Demangler {
         if destructor {
             self.append(b"~");
         }
-        self.append_base(scope);
+        self.append_base(scope)?;
         let end = self.buf.len() as u32;
-        Sym {
-            start,
-            end,
-            base_start,
-            base_end: end,
-            is_ctor: true,
-            ..Sym::span(start, end)
-        }
+        Some(Sym::named(start, end, base_start, end).with(CTOR))
     }
 
     fn attach_template_args(&mut self, name: Sym, args_start: u32, args_end: u32) -> Sym {
@@ -564,12 +487,12 @@ impl Demangler {
             if name.end > name.start && self.buf[name.end as usize - 1] == b'<' {
                 self.insert_at(args_start, b" ");
                 return name
-                    .as_name(name.start, args_end + 1, name.base_start, name.base_end)
-                    .with_template();
+                    .as_name(name.start, args_end + 1, name.start)
+                    .with(TEMPLATE);
             }
             return name
-                .as_name(name.start, args_end, name.base_start, name.base_end)
-                .with_template();
+                .as_name(name.start, args_end, name.start)
+                .with(TEMPLATE);
         }
         // Arguments were written at the tail. Move them to after `name`.
         self.scratch.clear();
@@ -577,34 +500,22 @@ impl Demangler {
             .extend_from_slice(&self.buf[args_start as usize..args_end as usize]);
         self.truncate(args_start);
         let start = self.buf.len() as u32;
-        let base_off = name.base_start - name.start;
-        let base_len = name.base_end - name.base_start;
         self.append_range(name);
         if self.buf.last() == Some(&b'<') {
             self.append(b" ");
         }
         let new_args_start = self.buf.len() as u32;
         self.append_scratch();
-        let delta = new_args_start - args_start;
-        if delta != 0 {
-            self.shift_contained(args_start, args_end, delta);
-        }
-        name.as_name(
-            start,
-            self.buf.len() as u32,
-            start + base_off,
-            start + base_off + base_len,
-        )
-        .with_template()
+        self.retarget(args_start, args_end, new_args_start);
+        name.as_name(start, self.buf.len() as u32, start)
+            .with(TEMPLATE)
     }
 
     fn format_params(&mut self, name: Sym, params: &[Sym]) -> Sym {
         let start = self.buf.len() as u32;
-        let base_off = name.base_start - name.start;
-        let base_len = name.base_end - name.base_start;
         let name_copy = self.buf.len() as u32;
         self.append_range(name);
-        if !name.side {
+        if !name.is(SIDE) {
             self.retarget(name.start, name.end, name_copy);
         }
         self.append(b"(");
@@ -614,77 +525,68 @@ impl Demangler {
             }
             let new_start = self.buf.len() as u32;
             self.append_range(*param);
-            if !param.side {
+            if !param.is(SIDE) {
                 self.retarget(param.start, param.end, new_start);
             }
         }
         self.append(b")");
-        let mut sym = name.as_name(
-            start,
-            self.buf.len() as u32,
-            start + base_off,
-            start + base_off + base_len,
-        );
-        sym.ends_with_template = false;
-        self.apply_name_qualifiers(sym)
+        let sym = name
+            .as_name(start, self.buf.len() as u32, start)
+            .without(TEMPLATE);
+        self.apply_name_qualifiers(sym, true)
     }
 
     /// `const` is printed only while parameters are shown. Ref-qualifiers always are.
-    fn apply_name_qualifiers(&mut self, sym: Sym) -> Sym {
-        if !sym.cv_const && !sym.cv_volatile && !sym.cv_restrict && sym.ref_qual == 0 {
+    fn apply_name_qualifiers(&mut self, sym: Sym, show_params: bool) -> Sym {
+        if !sym.is(QUALIFIERS) {
             return sym;
         }
         let sym = self.materialize_tail(sym);
-        if self.show_params {
-            if sym.cv_const {
+        if show_params {
+            if sym.is(CONST) {
                 self.append(b" const");
             }
-            if sym.cv_volatile {
+            if sym.is(VOLATILE) {
                 self.append(b" volatile");
             }
-            if sym.cv_restrict {
+            if sym.is(RESTRICT) {
                 self.append(b" restrict");
             }
         }
-        match sym.ref_qual {
-            1 => self.append(b" &"),
-            2 => self.append(b" &&"),
-            _ => {}
+        if sym.is(LVALUE_REF) {
+            self.append(b" &");
+        } else if sym.is(RVALUE_REF) {
+            self.append(b" &&");
         }
-        sym.as_name(
-            sym.start,
-            self.buf.len() as u32,
-            sym.base_start,
-            sym.base_end,
-        )
-        .clear_qualifiers()
+        sym.as_name(sym.start, self.buf.len() as u32, sym.start)
+            .without(QUALIFIERS)
     }
 
-    /// `'*'`, `'&'`, or `'O'` for `&&`.
-    fn wrap_pointer(&mut self, inner: Sym, kind: u8) -> Option<Sym> {
-        if kind != b'*'
-            && let Some(collapsed) = self.collapse_ref(inner, kind == b'O')
+    /// `code` is `P`, `R`, or `O`.
+    fn wrap_pointer(&mut self, inner: Sym, code: u8) -> Option<Sym> {
+        if code != b'P'
+            && let Some(collapsed) = self.collapse_ref(inner, code == b'O')
         {
             return Some(collapsed);
         }
-        let token: &[u8] = match kind {
-            b'*' => b"*",
-            b'&' => b"&",
+        let token: &[u8] = match code {
+            b'P' => b"*",
+            b'R' => b"&",
             b'O' => b"&&",
             _ => return None,
         };
-        if inner.suffix == NO_DECL {
+        if !inner.is_declarator() {
             let sym = self.materialize_tail(inner);
             self.append(token);
             return Some(sym.set_end(self.buf.len() as u32));
         }
         let sym = self.editable(inner);
-        if sym.group != NO_DECL {
-            let at = find_close(&self.buf, sym.group)?;
+        if let Some(group) = sym.group() {
+            let at = find_close(&self.buf, group)?;
             self.insert_at(at, token);
-            return Some(shift_local(sym, at, token.len() as u32));
+            return Some(sym.shifted(at, token.len() as u32));
         }
-        let at = sym.suffix;
+        let at = sym.suffix()?;
         let needs_space =
             at > 0 && !matches!(self.buf.get(at as usize - 1), Some(b' ' | b'(' | b'*'));
         let mut wrapped = Vec::with_capacity(token.len() + 3);
@@ -695,14 +597,13 @@ impl Demangler {
         wrapped.extend_from_slice(token);
         wrapped.extend_from_slice(b")");
         self.insert_at(at, &wrapped);
-        let mut sym = shift_local(sym, at, wrapped.len() as u32);
-        sym.group = at + u32::from(needs_space);
-        Some(sym)
+        let end = sym.end + wrapped.len() as u32;
+        Some(sym.set_end(end).with_group(at + u32::from(needs_space)))
     }
 
     /// `None` when `inner` is not a reference, so the caller appends one.
     fn collapse_ref(&mut self, inner: Sym, rvalue: bool) -> Option<Sym> {
-        if inner.suffix != NO_DECL || inner.group != NO_DECL {
+        if inner.is_declarator() {
             return None;
         }
         let bytes = self.sym_bytes(inner);
@@ -724,25 +625,25 @@ impl Demangler {
     }
 
     fn wrap_cv(&mut self, inner: Sym, text: &str) -> Option<Sym> {
-        let editing = inner.group != NO_DECL
-            || (inner.suffix != NO_DECL
-                && self
-                    .sym_bytes(inner)
-                    .get((inner.suffix - inner.start) as usize)
-                    == Some(&b' '));
+        let editing = inner.group().is_some()
+            || inner.suffix().is_some_and(|at| {
+                self.sym_bytes(inner).get((at - inner.start) as usize) == Some(&b' ')
+            });
         let sym = if editing {
             self.editable(inner)
         } else {
             self.materialize_tail(inner)
         };
-        if sym.group != NO_DECL {
-            let close = find_close(&self.buf, sym.group)?;
+        if let Some(group) = sym.group() {
+            let close = find_close(&self.buf, group)?;
             self.insert_at(close, text.as_bytes());
-            return Some(shift_local(sym, close, text.len() as u32));
+            return Some(sym.shifted(close, text.len() as u32));
         }
-        if sym.suffix != NO_DECL && self.buf.get(sym.suffix as usize) == Some(&b' ') {
-            self.insert_at(sym.suffix, text.as_bytes());
-            return Some(shift_local(sym, sym.suffix, text.len() as u32));
+        if let Some(at) = sym.suffix()
+            && self.buf.get(at as usize) == Some(&b' ')
+        {
+            self.insert_at(at, text.as_bytes());
+            return Some(sym.shifted(at, text.len() as u32));
         }
         self.append(text.as_bytes());
         Some(sym.set_end(self.buf.len() as u32))
@@ -753,8 +654,15 @@ impl Demangler {
         token.extend_from_slice(self.sym_bytes(class_ty));
         token.extend_from_slice(b"::*");
         let member = self.editable(member);
-        if member.suffix != NO_DECL && self.buf.get(member.suffix as usize) == Some(&b'(') {
-            let at = member.suffix;
+        if let Some(group) = member.group() {
+            let close = find_close(&self.buf, group)?;
+            token.insert(0, b' ');
+            self.insert_at(close, &token);
+            return Some(member.shifted(close, token.len() as u32));
+        }
+        if let Some(at) = member.suffix()
+            && self.buf.get(at as usize) == Some(&b'(')
+        {
             let needs_space =
                 at > 0 && !matches!(self.buf.get(at as usize - 1), Some(b' ' | b'(' | b'*'));
             let mut wrapped = Vec::with_capacity(token.len() + 3);
@@ -765,11 +673,10 @@ impl Demangler {
             wrapped.extend_from_slice(&token);
             wrapped.push(b')');
             self.insert_at(at, &wrapped);
-            let mut sym = shift_local(member, at, wrapped.len() as u32);
-            sym.group = at + u32::from(needs_space);
-            return Some(sym);
+            let end = member.end + wrapped.len() as u32;
+            return Some(member.set_end(end).with_group(at + u32::from(needs_space)));
         }
-        if member.suffix != NO_DECL || member.group != NO_DECL {
+        if member.suffix().is_some() {
             return None;
         }
         let member = self.materialize_tail(member);
@@ -781,33 +688,30 @@ impl Demangler {
     }
 
     fn wrap_array(&mut self, elem: Sym, dim: Option<usize>) -> Option<Sym> {
-        let editing = elem.group != NO_DECL || elem.suffix != NO_DECL;
-        let sym = if editing {
+        let sym = if elem.is_declarator() {
             self.editable(elem)
         } else {
             self.materialize_tail(elem)
         };
-        if sym.group != NO_DECL {
-            let close = find_close(&self.buf, sym.group)?;
+        if let Some(group) = sym.group() {
+            let close = find_close(&self.buf, group)?;
             let dim_text = render_dim(dim, true);
             self.insert_at(close, &dim_text);
-            return Some(shift_local(sym, close, dim_text.len() as u32));
+            return Some(sym.shifted(close, dim_text.len() as u32));
         }
-        if sym.suffix != NO_DECL && self.buf.get(sym.suffix as usize) == Some(&b' ') {
-            let at = sym.suffix + 1;
+        if let Some(suffix) = sym.suffix() {
+            if self.buf.get(suffix as usize) != Some(&b' ') {
+                return None;
+            }
+            let at = suffix + 1;
             let dim_text = render_dim(dim, false);
             self.insert_at(at, &dim_text);
-            return Some(shift_local(sym, at, dim_text.len() as u32));
-        }
-        if sym.suffix != NO_DECL {
-            return None;
+            return Some(sym.shifted(at, dim_text.len() as u32));
         }
         let dim_text = render_dim(dim, true);
         let suffix = self.buf.len() as u32;
         self.append(&dim_text);
-        let mut sym = sym.set_end(self.buf.len() as u32);
-        sym.suffix = suffix;
-        Some(sym)
+        Some(sym.set_end(self.buf.len() as u32).with_suffix(suffix))
     }
 
     fn glue(&mut self, parts: &[Glue<'_>]) -> Option<Sym> {
@@ -828,27 +732,18 @@ impl Demangler {
         if delta == 0 {
             return;
         }
-        let shift = |sym: &mut Sym| {
-            if !sym.side && sym.start >= from && sym.end <= to {
-                let shifted = sym.relocate((sym.start as i64 + delta) as u32);
-                *sym = shifted;
+        self.saved_mut().for_each(|sym| {
+            if !sym.is(SIDE) && sym.start >= from && sym.end <= to {
+                *sym = sym.relocate((sym.start as i64 + delta) as u32);
             }
-        };
-        for sym in &mut self.subs {
-            shift(sym);
-        }
-        for level in &mut self.template_params[..self.template_levels] {
-            for sym in level {
-                shift(sym);
-            }
-        }
+        });
     }
 
     /// Make `sym` occupy `[cursor, ...)`, dropping bytes that were written before it.
     ///
     /// Returns `None` when a substitution still points at those bytes.
     fn place_at_cursor(&mut self, sym: Sym, cursor: u32) -> Option<Sym> {
-        if !sym.side && sym.start == cursor {
+        if !sym.is(SIDE) && sym.start == cursor {
             return Some(sym);
         }
         if sym.end as usize != self.buf.len() {
@@ -871,29 +766,6 @@ impl Demangler {
         Some(sym.relocate(new_start))
     }
 
-    /// Move ranges that lay entirely inside `[from, to)` by `delta`.
-    fn shift_contained(&mut self, from: u32, to: u32, delta: u32) {
-        self.touch_prefix(from);
-        let shift = |sym: &mut Sym| {
-            if !sym.side && sym.start >= from && sym.end <= to {
-                *sym = sym.relocate(sym.start + delta);
-            }
-        };
-        for sym in &mut self.subs {
-            shift(sym);
-        }
-        for level in &mut self.template_params[..self.template_levels] {
-            for sym in level {
-                shift(sym);
-            }
-        }
-        for pack in &mut self.packs {
-            for sym in pack {
-                shift(sym);
-            }
-        }
-    }
-
     fn insert_at(&mut self, pos: u32, bytes: &[u8]) {
         self.touch_prefix(pos);
         let at = pos as usize;
@@ -903,25 +775,11 @@ impl Demangler {
         self.buf.copy_within(at..old_len, at + extra);
         self.buf[at..at + extra].copy_from_slice(bytes);
         let amount = extra as u32;
-        for sym in &mut self.subs {
-            if !sym.side {
-                shift_sym(sym, pos, amount);
+        self.saved_mut().for_each(|sym| {
+            if !sym.is(SIDE) {
+                sym.shift(pos, amount);
             }
-        }
-        for level in &mut self.template_params[..self.template_levels] {
-            for sym in level {
-                if !sym.side {
-                    shift_sym(sym, pos, amount);
-                }
-            }
-        }
-        for pack in &mut self.packs {
-            for sym in pack {
-                if !sym.side {
-                    shift_sym(sym, pos, amount);
-                }
-            }
-        }
+        });
     }
 
     /// Keep substitutions that name `[from, to)` by moving that text out of the output buffer.
@@ -931,47 +789,22 @@ impl Demangler {
         }
         self.touch_prefix(from);
         let bad = |sym: &Sym| {
-            if sym.side {
-                return false;
-            }
             let overlaps = sym.start < to && sym.end > from;
             let inside = sym.start >= from && sym.end <= to;
-            let base_overlaps = sym.base_start < to && sym.base_end > from;
-            let base_inside = sym.base_start >= from && sym.base_end <= to;
-            (overlaps && !inside) || (base_overlaps && !base_inside)
+            !sym.is(SIDE) && overlaps && !inside
         };
-        if self.subs.iter().any(bad)
-            || self.template_params[..self.template_levels]
-                .iter()
-                .any(|level| level.iter().any(bad))
-            || self.packs.iter().any(|pack| pack.iter().any(bad))
-        {
+        if self.saved().any(bad) {
             return None;
         }
         let new_base = self.side.len() as u32;
         self.side
             .extend_from_slice(&self.buf[from as usize..to as usize]);
         let delta = new_base as i64 - from as i64;
-        let shift = |sym: &mut Sym| {
-            if sym.side || sym.start < from || sym.end > to {
-                return;
+        self.saved_mut().for_each(|sym| {
+            if !sym.is(SIDE) && sym.start >= from && sym.end <= to {
+                *sym = sym.relocate((sym.start as i64 + delta) as u32).with(SIDE);
             }
-            *sym = sym.relocate((sym.start as i64 + delta) as u32);
-            sym.side = true;
-        };
-        for sym in &mut self.subs {
-            shift(sym);
-        }
-        for level in &mut self.template_params[..self.template_levels] {
-            for sym in level {
-                shift(sym);
-            }
-        }
-        for pack in &mut self.packs {
-            for sym in pack {
-                shift(sym);
-            }
-        }
+        });
         Some(())
     }
 
@@ -987,9 +820,7 @@ impl Demangler {
         let side_at = self.side.len() as u32;
         self.evict_junk(start, end)?;
         self.truncate(start);
-        let mut sym = Sym::span(side_at, side_at + (end - start));
-        sym.side = true;
-        Some(sym)
+        Some(Sym::span(side_at, side_at + (end - start)).with(SIDE))
     }
 
     fn truncate(&mut self, pos: u32) {
@@ -1035,7 +866,7 @@ impl Demangler {
             _ => {}
         }
         // `(type)number`. The type text stays addressable for substitutions.
-        let ty = if ty.side || ty.end as usize != self.buf.len() {
+        let ty = if ty.is(SIDE) || ty.end as usize != self.buf.len() {
             self.copy_to_main(ty)
         } else {
             ty
@@ -1057,24 +888,6 @@ impl Demangler {
         self.append(digits.as_bytes());
         Sym::span(start, self.buf.len() as u32)
     }
-}
-
-fn shift_sym(sym: &mut Sym, pos: u32, amount: u32) {
-    shift_range(&mut sym.start, &mut sym.end, pos, amount);
-    shift_range(&mut sym.base_start, &mut sym.base_end, pos, amount);
-    shift_index(&mut sym.suffix, pos, amount);
-    shift_index(&mut sym.group, pos, amount);
-}
-
-fn shift_index(idx: &mut u32, pos: u32, amount: u32) {
-    if *idx != NO_DECL && *idx >= pos {
-        *idx += amount;
-    }
-}
-
-fn shift_local(mut sym: Sym, pos: u32, amount: u32) -> Sym {
-    shift_sym(&mut sym, pos, amount);
-    sym
 }
 
 fn find_close(buf: &[u8], open: u32) -> Option<u32> {
@@ -1107,124 +920,31 @@ fn render_dim(dim: Option<usize>, leading_space: bool) -> Vec<u8> {
     out
 }
 
-fn operator_symbol(first: u8, second: u8) -> Option<&'static str> {
-    Some(match [first, second] {
-        [b'n', b'w'] => " new",
-        [b'n', b'a'] => " new[]",
-        [b'd', b'l'] => " delete",
-        [b'd', b'a'] => " delete[]",
-        [b'p', b's'] => "+",
-        [b'n', b'g'] => "-",
-        [b'a', b'd'] => "&",
-        [b'd', b'e'] => "*",
-        [b'c', b'o'] => "~",
-        [b'p', b'l'] => "+",
-        [b'm', b'i'] => "-",
-        [b'm', b'l'] => "*",
-        [b'd', b'v'] => "/",
-        [b'r', b'm'] => "%",
-        [b'a', b'n'] => "&",
-        [b'o', b'r'] => "|",
-        [b'e', b'o'] => "^",
-        [b'a', b'S'] => "=",
-        [b'p', b'L'] => "+=",
-        [b'm', b'I'] => "-=",
-        [b'm', b'L'] => "*=",
-        [b'd', b'V'] => "/=",
-        [b'r', b'M'] => "%=",
-        [b'a', b'N'] => "&=",
-        [b'o', b'R'] => "|=",
-        [b'e', b'O'] => "^=",
-        [b'l', b's'] => "<<",
-        [b'r', b's'] => ">>",
-        [b'l', b'S'] => "<<=",
-        [b'r', b'S'] => ">>=",
-        [b'e', b'q'] => "==",
-        [b'n', b'e'] => "!=",
-        [b'l', b't'] => "<",
-        [b'g', b't'] => ">",
-        [b'l', b'e'] => "<=",
-        [b'g', b'e'] => ">=",
-        [b'n', b't'] => "!",
-        [b'a', b'a'] => "&&",
-        [b'o', b'o'] => "||",
-        [b'p', b'p'] => "++",
-        [b'm', b'm'] => "--",
-        [b'c', b'm'] => ",",
-        [b'p', b'm'] => "->*",
-        [b'p', b't'] => "->",
-        [b'c', b'l'] => "()",
-        [b'i', b'x'] => "[]",
-        [b'q', b'u'] => "?:",
-        [b's', b's'] => "<=>",
+fn builtin_type(code: u8) -> Option<&'static str> {
+    Some(match code {
+        b'v' => "void",
+        b'w' => "wchar_t",
+        b'b' => "bool",
+        b'c' => "char",
+        b'a' => "signed char",
+        b'h' => "unsigned char",
+        b's' => "short",
+        b't' => "unsigned short",
+        b'i' => "int",
+        b'j' => "unsigned int",
+        b'l' => "long",
+        b'm' => "unsigned long",
+        b'x' => "long long",
+        b'y' => "unsigned long long",
+        b'n' => "__int128",
+        b'o' => "unsigned __int128",
+        b'f' => "float",
+        b'd' => "double",
+        b'e' => "long double",
+        b'g' => "__float128",
+        b'z' => "...",
         _ => return None,
     })
-}
-
-fn operator_arity(first: u8, second: u8) -> Option<u8> {
-    Some(match [first, second] {
-        [b'q', b'u'] => 3,
-        [b'p', b's']
-        | [b'n', b'g']
-        | [b'a', b'd']
-        | [b'd', b'e']
-        | [b'c', b'o']
-        | [b'n', b't']
-        | [b'p', b'p']
-        | [b'm', b'm']
-        | [b'd', b'l']
-        | [b'd', b'a'] => 1,
-        _ if operator_symbol(first, second).is_some() => 2,
-        _ => return None,
-    })
-}
-
-/// Expression forms that are not a plain unary or binary operator.
-fn expression_special(first: u8, second: u8) -> bool {
-    matches!(
-        [first, second],
-        [b'c', b'l']
-            | [b'c', b'v']
-            | [b't', b'l']
-            | [b'i', b'l']
-            | [b'd', b'c']
-            | [b's', b'c']
-            | [b'c', b'c']
-            | [b'r', b'c']
-            | [b't', b'i']
-            | [b't', b'e']
-            | [b's', b't']
-            | [b's', b'z']
-            | [b'a', b't']
-            | [b'a', b'z']
-            | [b'n', b'x']
-            | [b's', b'o']
-            | [b'd', b't']
-            | [b'p', b't']
-            | [b'd', b's']
-            | [b's', b'Z']
-            | [b's', b'P']
-            | [b's', b'p']
-            | [b't', b'w']
-            | [b't', b'r']
-            | [b'g', b's']
-            | [b'n', b'w']
-            | [b'n', b'a']
-            | [b'd', b'l']
-            | [b'd', b'a']
-    )
-}
-
-fn shift_range(start: &mut u32, end: &mut u32, pos: u32, amount: u32) {
-    if *end <= pos {
-        return;
-    }
-    if *start >= pos {
-        *start += amount;
-        *end += amount;
-    } else {
-        *end += amount;
-    }
 }
 
 struct Expr {
@@ -1248,23 +968,79 @@ enum Glue<'a> {
     Sym(Sym),
 }
 
+/// A `Dp` whose pattern is being printed.
+#[derive(Clone, Copy)]
+struct Expansion {
+    /// Pack parameters resolve to this element.
+    index: usize,
+    /// Length of the first pack that the pattern referenced.
+    len: Option<usize>,
+}
+
+/// State of one symbol.
+///
+/// Any `None` abandons the symbol, so nothing here needs restoring on failure.
 struct Parser<'a> {
     d: &'a mut Demangler,
     input: &'a [u8],
     pos: usize,
+    depth: u32,
+    /// Inside `J...E`. An unexpanded pack expansion prints no extra `...`.
+    in_arg_pack: bool,
+    expansion: Option<Expansion>,
+    /// Record substitutions. Later copies of a pack pattern leave this off.
+    record_subs: bool,
+    /// Inside a lambda signature. `T_` there is that lambda's `auto`.
+    in_lambda_sig: bool,
+    /// Local names and expression literals print parameter lists.
+    show_params: bool,
+    /// `parse_type` depth. A type's template arguments do not open a scope.
+    type_depth: u32,
+    /// Cv-qualifiers still to print after a parameter list.
+    defer_depth: u32,
+    /// Top-level encoding is `N` and every component so far is a plain source name.
+    ///
+    /// Rust legacy names have that shape. Tracking it here avoids a second scan of the
+    /// unparsed parameter types.
+    legacy_plain: bool,
 }
 
 impl<'a> Parser<'a> {
-    fn enter(&mut self) -> Option<()> {
-        if self.d.depth >= MAX_DEPTH {
-            return None;
+    fn new(d: &'a mut Demangler, input: &'a [u8], pos: usize) -> Self {
+        Self {
+            d,
+            input,
+            pos,
+            depth: 0,
+            in_arg_pack: false,
+            expansion: None,
+            record_subs: true,
+            in_lambda_sig: false,
+            show_params: false,
+            type_depth: 0,
+            defer_depth: 0,
+            // Only a top-level nested name can be a Rust legacy symbol.
+            legacy_plain: input.get(pos) == Some(&b'N'),
         }
-        self.d.depth += 1;
-        Some(())
     }
 
-    fn leave(&mut self) {
-        self.d.depth -= 1;
+    /// Run `parse` one level deeper, within [`MAX_DEPTH`].
+    fn nested<T>(&mut self, parse: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
+        if self.depth >= MAX_DEPTH {
+            return None;
+        }
+        self.depth += 1;
+        let parsed = parse(self);
+        self.depth -= 1;
+        parsed
+    }
+
+    /// Run `parse` on something that must not take the enclosing function's cv-qualifiers.
+    fn undeferred<T>(&mut self, parse: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
+        let saved = std::mem::take(&mut self.defer_depth);
+        let parsed = parse(self);
+        self.defer_depth = saved;
+        parsed
     }
 
     fn peek(&self) -> Option<u8> {
@@ -1450,21 +1226,11 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_name(&mut self) -> Option<Sym> {
-        self.enter()?;
-        let parsed = if self.peek() == Some(b'N') {
-            self.parse_nested_name()
-        } else if self.peek() == Some(b'Z') {
-            self.parse_local_name()
-        } else {
-            // An unscoped name's template arguments are not the encoding's qualifiers.
-            let saved = self.d.defer_depth;
-            self.d.defer_depth = 0;
-            let parsed = self.parse_unscoped_name();
-            self.d.defer_depth = saved;
-            parsed
-        };
-        self.leave();
-        parsed
+        self.nested(|parser| match parser.peek() {
+            Some(b'N') => parser.parse_nested_name(),
+            Some(b'Z') => parser.parse_local_name(),
+            _ => parser.undeferred(Self::parse_unscoped_name),
+        })
     }
 
     fn parse_unscoped_name(&mut self) -> Option<Sym> {
@@ -1482,7 +1248,7 @@ impl<'a> Parser<'a> {
 
         if self.peek() == Some(b'I') {
             if !is_subst {
-                self.d.push_sub(name);
+                self.push_sub(name);
             }
             let (args_start, args_end) = self.parse_template_args(true)?;
             name = self.d.attach_template_args(name, args_start, args_end);
@@ -1494,34 +1260,27 @@ impl<'a> Parser<'a> {
 
     fn parse_nested_name(&mut self) -> Option<Sym> {
         self.eat(b'N')?;
-        let defer_this = self.d.defer_depth > 0;
+        let defer_this = self.defer_depth > 0;
         if defer_this {
-            self.d.defer_depth -= 1;
+            self.defer_depth -= 1;
         }
-        let mut cv_const = false;
-        let mut cv_volatile = false;
-        let mut cv_restrict = false;
-        let mut ref_qual = 0u8;
+        let mut qualifiers = 0;
         if self.eat(b'H').is_some() {
             // `H` is not a source-name length, so this cannot be a Rust legacy symbol.
-            self.d.legacy_plain = false;
+            self.legacy_plain = false;
         } else {
-            if self.eat(b'r').is_some() {
-                cv_restrict = true;
-            }
-            if self.eat(b'V').is_some() {
-                cv_volatile = true;
-            }
-            if self.eat(b'K').is_some() {
-                cv_const = true;
+            for (code, flag) in [(b'r', RESTRICT), (b'V', VOLATILE), (b'K', CONST)] {
+                if self.eat(code).is_some() {
+                    qualifiers |= flag;
+                }
             }
             if self.eat(b'R').is_some() {
-                ref_qual = 1;
+                qualifiers |= LVALUE_REF;
             } else if self.eat(b'O').is_some() {
-                ref_qual = 2;
+                qualifiers |= RVALUE_REF;
             }
-            if cv_restrict || cv_volatile || cv_const || ref_qual != 0 {
-                self.d.legacy_plain = false;
+            if qualifiers != 0 {
+                self.legacy_plain = false;
             }
         }
 
@@ -1533,21 +1292,21 @@ impl<'a> Parser<'a> {
             }
             match self.peek() {
                 Some(b'T') => {
-                    self.d.legacy_plain = false;
+                    self.legacy_plain = false;
                     if so_far.is_some() {
                         return None;
                     }
                     so_far = Some(self.parse_template_param()?);
                 }
                 Some(b'I') => {
-                    self.d.legacy_plain = false;
+                    self.legacy_plain = false;
                     let prefix = so_far?;
                     let (args_start, args_end) = self.parse_template_args(true)?;
                     so_far = Some(self.d.attach_template_args(prefix, args_start, args_end));
                 }
                 Some(b'D') if matches!(self.peek_at(1), Some(b't' | b'T')) => return None,
                 Some(b'S') => {
-                    self.d.legacy_plain = false;
+                    self.legacy_plain = false;
                     let subst = if self.starts_with(b"St") {
                         self.pos += 2;
                         self.d.push_str("std")
@@ -1563,65 +1322,62 @@ impl<'a> Parser<'a> {
                     continue;
                 }
                 Some(b'1'..=b'9') => {
-                    // Keep a run of source names in locals. Returning an `Option<Sym>` for each one
-                    // goes through memory and stalls on store forwarding.
+                    // Most of a typical name is a run of source names. Going through
+                    // `parse_unqualified` for each one is measurably slower.
                     let mut start = so_far.map(|scope| self.d.materialize_tail(scope).start);
                     loop {
                         if start.is_some() {
                             self.d.append(b"::");
                         }
                         let (base_start, base_end) = self.parse_source_name_range()?;
-                        let mut name = Sym::span(base_start, base_end);
+                        let mut end = base_end;
                         if self.peek() == Some(b'B') {
-                            name.end = self.parse_abi_tags(name)?.end;
+                            end = self.parse_abi_tags(Sym::span(base_start, base_end))?.end;
                         }
-                        name.start = *start.get_or_insert(base_start);
+                        let start = *start.get_or_insert(base_start);
+                        let name = Sym::named(start, end, base_start, base_end);
                         if !matches!(self.peek(), Some(b'1'..=b'9')) {
                             so_far = Some(name);
                             break;
                         }
-                        self.d.push_sub(name);
+                        self.push_sub(name);
                     }
                 }
                 _ => {
                     so_far = Some(self.parse_unqualified(so_far)?);
                 }
             }
-            pushed_last = self.d.push_sub(so_far?);
+            pushed_last = self.push_sub(so_far?);
             if self.eat(b'M').is_some() {
-                self.d.legacy_plain = false;
+                self.legacy_plain = false;
             }
         }
 
         if pushed_last {
             self.d.subs.pop()?;
         }
-        let mut name = so_far?;
-        name.cv_const = cv_const;
-        name.cv_volatile = cv_volatile;
-        name.cv_restrict = cv_restrict;
-        name.ref_qual = ref_qual;
-        if defer_this || (ref_qual == 0 && !cv_const && !cv_volatile && !cv_restrict) {
+        let name = so_far?.without(QUALIFIERS).with(qualifiers);
+        if defer_this || qualifiers == 0 {
             Some(name)
         } else {
-            Some(self.d.apply_name_qualifiers(name))
+            Some(self.d.apply_name_qualifiers(name, self.show_params))
         }
     }
 
     fn parse_unqualified(&mut self, scope: Option<Sym>) -> Option<Sym> {
         if self.peek() == Some(b'L') && matches!(self.peek_at(1), Some(b'0'..=b'9')) {
             // The legacy scan does not skip this `L`.
-            self.d.legacy_plain = false;
+            self.legacy_plain = false;
             self.pos += 1;
         }
-        if self.d.legacy_plain && !matches!(self.peek(), Some(b'1'..=b'9')) {
-            self.d.legacy_plain = false;
+        if self.legacy_plain && !matches!(self.peek(), Some(b'1'..=b'9')) {
+            self.legacy_plain = false;
         }
 
         let mut joined = false;
         let leaf = if matches!(self.peek(), Some(b'1'..=b'9')) {
             if let Some(scope) = scope {
-                let start = if !scope.side && scope.end as usize == self.d.buf.len() {
+                let start = if !scope.is(SIDE) && scope.end as usize == self.d.buf.len() {
                     scope.start
                 } else {
                     let start = self.d.buf.len() as u32;
@@ -1632,7 +1388,7 @@ impl<'a> Parser<'a> {
                 let name = self.parse_source_name()?;
                 let name = self.with_abi_tags(name)?;
                 joined = true;
-                name.as_name(start, name.end, name.base_start, name.base_end)
+                name.as_name(start, name.end, name.start)
             } else {
                 let name = self.parse_source_name()?;
                 self.with_abi_tags(name)?
@@ -1680,13 +1436,13 @@ impl<'a> Parser<'a> {
             if !matches!(self.bump()?, b'1'..=b'5') {
                 return None;
             }
-            return Some(self.d.qualify_ctor(scope, false));
+            return self.d.qualify_ctor(scope, false);
         }
         if matches!(self.peek(), Some(b'D'))
             && matches!(self.peek_at(1), Some(b'0' | b'1' | b'2' | b'4' | b'5'))
         {
             self.pos += 2;
-            return Some(self.d.qualify_ctor(scope, true));
+            return self.d.qualify_ctor(scope, true);
         }
         None
     }
@@ -1703,7 +1459,7 @@ impl<'a> Parser<'a> {
     fn parse_abi_tags(&mut self, mut name: Sym) -> Option<Sym> {
         while self.peek() == Some(b'B') && matches!(self.peek_at(1), Some(b'0'..=b'9')) {
             // `B` is not a source-name length, so this is not a Rust legacy symbol.
-            self.d.legacy_plain = false;
+            self.legacy_plain = false;
             self.pos += 1;
             name = self.d.materialize_tail(name);
             self.d.append(b"[abi:");
@@ -1718,20 +1474,13 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_template_args(&mut self, tag: bool) -> Option<(u32, u32)> {
-        self.enter()?;
-        // Argument types must not take the enclosing function's cv-qualifiers.
-        let saved = self.d.defer_depth;
-        self.d.defer_depth = 0;
-        let parsed = self.parse_template_args_inner(tag);
-        self.d.defer_depth = saved;
-        self.leave();
-        parsed
+        self.nested(|parser| parser.undeferred(|parser| parser.parse_template_args_inner(tag)))
     }
 
     fn parse_template_args_inner(&mut self, tag: bool) -> Option<(u32, u32)> {
         self.eat(b'I')?;
         // Only the name being encoded opens a template scope.
-        let track = tag && self.d.type_depth == 0;
+        let track = tag && self.type_depth == 0;
         if track {
             self.d.begin_template_level();
         }
@@ -1743,24 +1492,9 @@ impl<'a> Parser<'a> {
             if self.peek() == Some(b'Q') {
                 return None;
             }
-            let mark = self.d.buf.len() as u32;
-            if !first {
-                self.d.append(b", ");
-            }
-            let cursor = self.d.buf.len() as u32;
-            let arg = self.parse_template_arg()?;
-            let arg = self.d.place_at_cursor(arg, cursor)?;
+            let arg = self.parse_list_item(&mut first, Self::parse_template_arg)?;
             // Drop scopes opened while parsing this argument.
             self.d.template_levels = base_level;
-            if arg.empty_pack {
-                // Keep the parameter slot, but do not print an empty expansion.
-                self.d.truncate(mark);
-                if track {
-                    self.d.push_template_arg(Sym::blank(mark))?;
-                }
-                continue;
-            }
-            first = false;
             if track {
                 self.d.push_template_arg(arg)?;
             }
@@ -1772,7 +1506,29 @@ impl<'a> Parser<'a> {
         Some((start, self.d.buf.len() as u32))
     }
 
-    #[inline(always)]
+    /// Write one item of a comma-separated list at the tail. `first` clears once one is printed.
+    ///
+    /// An empty pack prints nothing, not even its separator.
+    fn parse_list_item(
+        &mut self,
+        first: &mut bool,
+        parse: impl FnOnce(&mut Self) -> Option<Sym>,
+    ) -> Option<Sym> {
+        let mark = self.d.buf.len() as u32;
+        if !*first {
+            self.d.append(b", ");
+        }
+        let cursor = self.d.buf.len() as u32;
+        let item = parse(self)?;
+        if item.is(EMPTY_PACK) {
+            self.d.detach_tail(cursor)?;
+            self.d.truncate(mark);
+            return Some(Sym::blank(mark));
+        }
+        *first = false;
+        self.d.place_at_cursor(item, cursor)
+    }
+
     fn parse_template_arg(&mut self) -> Option<Sym> {
         let sym = match self.peek() {
             Some(b'X') => self.parse_expression_template_arg()?,
@@ -1784,50 +1540,31 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_arg_pack(&mut self) -> Option<Sym> {
-        self.enter()?;
-        let parsed = self.parse_arg_pack_inner();
-        self.leave();
-        parsed
+        self.nested(Self::parse_arg_pack_inner)
     }
 
     fn parse_arg_pack_inner(&mut self) -> Option<Sym> {
         self.eat(b'J')?;
         let start = self.d.buf.len() as u32;
-        let saved = self.d.in_arg_pack;
-        self.d.in_arg_pack = true;
+        let saved = std::mem::replace(&mut self.in_arg_pack, true);
         let mut elements = Vec::new();
         let mut first = true;
         while self.peek() != Some(b'E') {
-            let mark = self.d.buf.len() as u32;
-            if !first {
-                self.d.append(b", ");
-            }
-            let cursor = self.d.buf.len() as u32;
-            let Some(arg) = self.parse_template_arg() else {
-                self.d.in_arg_pack = saved;
-                return None;
-            };
-            let Some(arg) = self.d.place_at_cursor(arg, cursor) else {
-                self.d.in_arg_pack = saved;
-                return None;
-            };
-            if arg.empty_pack {
-                self.d.truncate(mark);
+            let arg = self.parse_list_item(&mut first, Self::parse_template_arg)?;
+            if arg.is(EMPTY_PACK) {
                 continue;
             }
             if arg.end as usize != self.d.buf.len() {
-                self.d.in_arg_pack = saved;
                 return None;
             }
-            first = false;
             elements.push(arg);
         }
-        self.d.in_arg_pack = saved;
+        self.in_arg_pack = saved;
         self.eat(b'E')?;
         let pack_id = u32::try_from(self.d.packs.len()).ok()?;
         self.d.packs.push(elements);
         let mut sym = Sym::span(start, self.d.buf.len() as u32);
-        sym.pack = pack_id;
+        sym.set_kind(PACK, pack_id);
         Some(sym)
     }
 
@@ -1838,21 +1575,18 @@ impl<'a> Parser<'a> {
     fn parse_pack_expansion(&mut self) -> Option<Sym> {
         self.pos += 2;
         let pattern = self.pos;
-        let outer_expanding = self.d.expanding;
-        let outer_index = self.d.pack_index;
-        let outer_record = self.d.record_subs;
-        let outer_len = self.d.expand_len;
-        let outer_edit = self.d.lowest_edit;
+        let outer = self.expansion.replace(Expansion {
+            index: 0,
+            len: None,
+        });
+        let outer_record = self.record_subs;
+        let outer_edit = std::mem::replace(&mut self.d.lowest_edit, u32::MAX);
 
         let start = self.d.buf.len() as u32;
-        self.d.expanding = true;
-        self.d.pack_index = 0;
-        self.d.expand_len = None;
-        self.d.lowest_edit = u32::MAX;
         let first = self.parse_type()?;
 
-        let sym = match self.d.expand_len {
-            None if self.d.in_arg_pack || first.empty_pack => first,
+        let sym = match self.expansion?.len {
+            None if self.in_arg_pack || first.is(EMPTY_PACK) => first,
             None => self.d.append_suffix(first, "..."),
             Some(0) => {
                 if self.d.lowest_edit < start {
@@ -1865,7 +1599,7 @@ impl<'a> Parser<'a> {
                     .d
                     .subs
                     .iter()
-                    .filter(|sym| !sym.side && sym.end > start)
+                    .filter(|sym| !sym.is(SIDE) && sym.end > start)
                     .fold(start, |from, sym| from.min(sym.start));
                 self.d.evict_junk(from, self.d.buf.len() as u32)?;
                 self.d.truncate(start);
@@ -1873,12 +1607,11 @@ impl<'a> Parser<'a> {
             }
             Some(len) => {
                 self.d.place_at_cursor(first, start)?;
-                self.d.record_subs = false;
+                self.record_subs = false;
                 for index in 1..len {
                     self.d.append(b", ");
                     self.pos = pattern;
-                    self.d.pack_index = index;
-                    self.d.expand_len = None;
+                    self.expansion = Some(Expansion { index, len: None });
                     let cursor = self.d.buf.len() as u32;
                     let sym = self.parse_type()?;
                     self.d.place_at_cursor(sym, cursor)?;
@@ -1886,10 +1619,8 @@ impl<'a> Parser<'a> {
                 Sym::span(start, self.d.buf.len() as u32)
             }
         };
-        self.d.expanding = outer_expanding;
-        self.d.pack_index = outer_index;
-        self.d.record_subs = outer_record;
-        self.d.expand_len = outer_len;
+        self.expansion = outer;
+        self.record_subs = outer_record;
         self.d.lowest_edit = self.d.lowest_edit.min(outer_edit);
         Some(sym)
     }
@@ -1898,14 +1629,9 @@ impl<'a> Parser<'a> {
         self.pos += 2;
         let start = self.d.buf.len() as u32;
         self.d.append(b"{lambda(");
-        let saved_depth = self.d.defer_depth;
-        self.d.defer_depth = 0;
-        let saved_lambda = self.d.in_lambda_sig;
-        self.d.in_lambda_sig = true;
-        let params = self.parse_lambda_params();
-        self.d.in_lambda_sig = saved_lambda;
-        self.d.defer_depth = saved_depth;
-        params?;
+        let saved = std::mem::replace(&mut self.in_lambda_sig, true);
+        self.undeferred(Self::parse_lambda_params)?;
+        self.in_lambda_sig = saved;
         let number = if matches!(self.peek(), Some(b'0'..=b'9')) {
             Some(self.parse_number()?)
         } else {
@@ -1928,18 +1654,7 @@ impl<'a> Parser<'a> {
         } else {
             let mut first = true;
             while self.peek() != Some(b'E') {
-                let mark = self.d.buf.len() as u32;
-                if !first {
-                    self.d.append(b", ");
-                }
-                let cursor = self.d.buf.len() as u32;
-                let ty = self.parse_type()?;
-                if ty.empty_pack {
-                    self.d.truncate(mark);
-                    continue;
-                }
-                first = false;
-                self.d.place_at_cursor(ty, cursor)?;
+                self.parse_list_item(&mut first, Self::parse_type)?;
             }
         }
         self.eat(b'E')?;
@@ -1956,10 +1671,9 @@ impl<'a> Parser<'a> {
     /// omits parameter lists.
     fn parse_encoding_with_params(&mut self) -> Option<Sym> {
         // This encoding's template parameters stay in scope when the name is used as a type.
-        let saved_types = self.d.type_depth;
-        self.d.type_depth = 0;
+        let saved = std::mem::take(&mut self.type_depth);
         let parsed = self.parse_encoding_body();
-        self.d.type_depth = saved_types;
+        self.type_depth = saved;
         parsed
     }
 
@@ -1967,59 +1681,45 @@ impl<'a> Parser<'a> {
         if matches!(self.peek(), Some(b'T' | b'G')) {
             return self.parse_special_name();
         }
-        self.d.defer_depth += 1;
-        let seen = self.d.defer_depth;
-        let name = self.parse_name();
-        if self.d.defer_depth == seen {
-            self.d.defer_depth -= 1;
+        self.defer_depth += 1;
+        let seen = self.defer_depth;
+        let name = self.parse_name()?;
+        if self.defer_depth == seen {
+            self.defer_depth -= 1;
         }
-        let name = name?;
         if self.at_encoding_end() {
-            return Some(self.d.apply_name_qualifiers(name));
+            return Some(self.d.apply_name_qualifiers(name, self.show_params));
         }
-        if name.ends_with_template && !name.is_ctor {
-            let saved = self.d.defer_depth;
-            self.d.defer_depth = 0;
-            let ty = self.parse_type();
-            self.d.defer_depth = saved;
-            ty?;
+        if name.is(TEMPLATE) && !name.is(CTOR) {
+            self.undeferred(Self::parse_type)?;
             if self.at_encoding_end() {
-                return Some(self.d.apply_name_qualifiers(name));
+                return Some(self.d.apply_name_qualifiers(name, self.show_params));
             }
         }
-        let saved = self.d.defer_depth;
-        self.d.defer_depth = 0;
-        let mut params = Vec::new();
-        let parsed_params = if self.peek() == Some(b'v')
-            && matches!(self.peek_at(1), None | Some(b'E' | b'.' | b'_'))
-        {
-            self.pos += 1;
-            Some(())
-        } else {
-            let mut ok = Some(());
-            while !self.at_encoding_end() {
-                match self.parse_type() {
-                    Some(ty) if !ty.empty_pack => params.push(ty),
-                    Some(_) => {}
-                    None => {
-                        ok = None;
-                        break;
-                    }
-                }
-            }
-            ok
-        };
-        self.d.defer_depth = saved;
-        parsed_params?;
+        let params = self.undeferred(Self::parse_bare_params)?;
         Some(self.d.format_params(name, &params))
+    }
+
+    fn parse_bare_params(&mut self) -> Option<Vec<Sym>> {
+        let mut params = Vec::new();
+        if self.peek() == Some(b'v') && matches!(self.peek_at(1), None | Some(b'E' | b'.' | b'_')) {
+            self.pos += 1;
+            return Some(params);
+        }
+        while !self.at_encoding_end() {
+            let ty = self.parse_type()?;
+            if !ty.is(EMPTY_PACK) {
+                params.push(ty);
+            }
+        }
+        Some(params)
     }
 
     fn parse_local_name(&mut self) -> Option<Sym> {
         self.eat(b'Z')?;
-        let saved = self.d.show_params;
-        self.d.show_params = true;
+        let saved = std::mem::replace(&mut self.show_params, true);
         let parsed = self.parse_local_name_body();
-        self.d.show_params = saved;
+        self.show_params = saved;
         parsed
     }
 
@@ -2050,11 +1750,9 @@ impl<'a> Parser<'a> {
                 return None;
             }
             self.pos += 2;
-            let saved = self.d.show_params;
-            self.d.show_params = true;
-            let parsed = self.parse_encoding_with_params();
-            self.d.show_params = saved;
-            let sym = parsed?;
+            let saved = std::mem::replace(&mut self.show_params, true);
+            let sym = self.parse_encoding_with_params()?;
+            self.show_params = saved;
             self.eat(b'E')?;
             return Some(sym);
         }
@@ -2086,10 +1784,37 @@ impl<'a> Parser<'a> {
             index
         };
         // Itanium mangles `auto` in a lambda parameter list as a template parameter.
-        if self.d.in_lambda_sig {
+        if self.in_lambda_sig {
             return Some(self.d.push_str("auto"));
         }
-        self.d.resolve_template_arg(index)
+        self.resolve_template_arg(index)
+    }
+
+    /// Resolve `T_` / `Tn_`. While expanding `Dp`, a pack yields one element.
+    fn resolve_template_arg(&mut self, index: usize) -> Option<Sym> {
+        let sym = self.d.template_arg(index)?;
+        let (Some(expansion), Some(pack)) = (&mut self.expansion, sym.pack()) else {
+            return Some(sym);
+        };
+        let pack = self.d.packs.get(pack)?;
+        if *expansion.len.get_or_insert(pack.len()) == 0 {
+            return Some(Sym::blank(self.d.buf.len() as u32));
+        }
+        pack.get(expansion.index).copied()
+    }
+
+    /// Returns whether `sym` was recorded.
+    fn push_sub(&mut self, sym: Sym) -> bool {
+        if !self.record_subs {
+            return false;
+        }
+        if sym.is(EMPTY_PACK) {
+            // An empty pack has no text, but it still takes a substitution number.
+            self.d.subs.push(Sym::blank(0));
+        } else {
+            self.d.subs.push(sym);
+        }
+        true
     }
 
     fn parse_substitution(&mut self) -> Option<Sym> {
@@ -2125,112 +1850,27 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_type(&mut self) -> Option<Sym> {
-        self.enter()?;
-        self.d.type_depth += 1;
-        let parsed = self.parse_type_inner();
-        self.d.type_depth -= 1;
-        self.leave();
+        self.type_depth += 1;
+        let parsed = self.nested(Self::parse_type_inner);
+        self.type_depth -= 1;
         parsed
     }
 
-    fn push_builtin(&mut self, text: &str) -> Sym {
-        self.d.push_str(text)
-    }
-
     fn parse_type_inner(&mut self) -> Option<Sym> {
-        match self.peek()? {
-            b'v' => {
-                self.pos += 1;
-                Some(self.push_builtin("void"))
-            }
-            b'w' => {
-                self.pos += 1;
-                Some(self.push_builtin("wchar_t"))
-            }
-            b'b' => {
-                self.pos += 1;
-                Some(self.push_builtin("bool"))
-            }
-            b'c' => {
-                self.pos += 1;
-                Some(self.push_builtin("char"))
-            }
-            b'a' => {
-                self.pos += 1;
-                Some(self.push_builtin("signed char"))
-            }
-            b'h' => {
-                self.pos += 1;
-                Some(self.push_builtin("unsigned char"))
-            }
-            b's' => {
-                self.pos += 1;
-                Some(self.push_builtin("short"))
-            }
-            b't' => {
-                self.pos += 1;
-                Some(self.push_builtin("unsigned short"))
-            }
-            b'i' => {
-                self.pos += 1;
-                Some(self.push_builtin("int"))
-            }
-            b'j' => {
-                self.pos += 1;
-                Some(self.push_builtin("unsigned int"))
-            }
-            b'l' => {
-                self.pos += 1;
-                Some(self.push_builtin("long"))
-            }
-            b'm' => {
-                self.pos += 1;
-                Some(self.push_builtin("unsigned long"))
-            }
-            b'x' => {
-                self.pos += 1;
-                Some(self.push_builtin("long long"))
-            }
-            b'y' => {
-                self.pos += 1;
-                Some(self.push_builtin("unsigned long long"))
-            }
-            b'n' => {
-                self.pos += 1;
-                Some(self.push_builtin("__int128"))
-            }
-            b'o' => {
-                self.pos += 1;
-                Some(self.push_builtin("unsigned __int128"))
-            }
-            b'f' => {
-                self.pos += 1;
-                Some(self.push_builtin("float"))
-            }
-            b'd' => {
-                self.pos += 1;
-                Some(self.push_builtin("double"))
-            }
-            b'e' => {
-                self.pos += 1;
-                Some(self.push_builtin("long double"))
-            }
-            b'g' => {
-                self.pos += 1;
-                Some(self.push_builtin("__float128"))
-            }
-            b'z' => {
-                self.pos += 1;
-                Some(self.push_builtin("..."))
-            }
+        let code = self.peek()?;
+        if let Some(builtin) = builtin_type(code) {
+            self.pos += 1;
+            return Some(self.d.push_str(builtin));
+        }
+        match code {
             b'D' if self.peek_at(1) == Some(b'p') => {
                 let sym = self.parse_pack_expansion()?;
-                self.d.push_sub(sym);
+                self.push_sub(sym);
                 Some(sym)
             }
             b'D' if self.function_prefix() => {
                 let sym = self.parse_prefixed_function(false, false, false)?;
-                self.d.push_sub(sym);
+                self.push_sub(sym);
                 Some(sym)
             }
             b'D' => self.parse_d_type(),
@@ -2240,17 +1880,17 @@ impl<'a> Parser<'a> {
                 if self.peek() == Some(b'I') {
                     return None;
                 }
-                self.d.push_sub(name);
+                self.push_sub(name);
                 Some(name)
             }
             b'A' => {
                 let sym = self.parse_array_type()?;
-                self.d.push_sub(sym);
+                self.push_sub(sym);
                 Some(sym)
             }
             b'F' => {
                 let sym = self.parse_prefixed_function(false, false, false)?;
-                self.d.push_sub(sym);
+                self.push_sub(sym);
                 Some(sym)
             }
             b'M' => {
@@ -2258,28 +1898,14 @@ impl<'a> Parser<'a> {
                 let class_ty = self.parse_type()?;
                 let member = self.parse_type()?;
                 let sym = self.d.wrap_member_pointer(class_ty, member)?;
-                self.d.push_sub(sym);
+                self.push_sub(sym);
                 Some(sym)
             }
-            b'P' => {
+            b'P' | b'R' | b'O' => {
                 self.pos += 1;
                 let inner = self.parse_type()?;
-                let sym = self.d.wrap_pointer(inner, b'*')?;
-                self.d.push_sub(sym);
-                Some(sym)
-            }
-            b'R' => {
-                self.pos += 1;
-                let inner = self.parse_type()?;
-                let sym = self.d.wrap_pointer(inner, b'&')?;
-                self.d.push_sub(sym);
-                Some(sym)
-            }
-            b'O' => {
-                self.pos += 1;
-                let inner = self.parse_type()?;
-                let sym = self.d.wrap_pointer(inner, b'O')?;
-                self.d.push_sub(sym);
+                let sym = self.d.wrap_pointer(inner, code)?;
+                self.push_sub(sym);
                 Some(sym)
             }
             b'K' | b'V' | b'r' | b'U' => self.parse_qualified_type(),
@@ -2289,43 +1915,30 @@ impl<'a> Parser<'a> {
                 }
                 let param = self.parse_template_param()?;
                 if self.peek() == Some(b'I') {
-                    self.d.push_sub(param);
+                    self.push_sub(param);
                     let (args_start, args_end) = self.parse_template_args(false)?;
                     let sym = self.d.attach_template_args(param, args_start, args_end);
-                    self.d.push_sub(sym);
+                    self.push_sub(sym);
                     Some(sym)
                 } else {
-                    self.d.push_sub(param);
+                    self.push_sub(param);
                     Some(param)
                 }
             }
             b'S' if self.peek_at(1) != Some(b't') => {
-                let mut is_subst = false;
-                let name = if self.peek() == Some(b'S') {
-                    let subst = self.parse_substitution()?;
-                    is_subst = true;
-                    subst
-                } else {
-                    self.parse_unscoped_name()?
-                };
+                let name = self.parse_substitution()?;
                 if self.peek() == Some(b'I') {
-                    if !is_subst {
-                        self.d.push_sub(name);
-                    }
                     let (args_start, args_end) = self.parse_template_args(false)?;
                     let sym = self.d.attach_template_args(name, args_start, args_end);
-                    self.d.push_sub(sym);
+                    self.push_sub(sym);
                     Some(sym)
-                } else if is_subst {
-                    Some(name)
                 } else {
-                    self.d.push_sub(name);
                     Some(name)
                 }
             }
             _ => {
                 let name = self.parse_name()?;
-                self.d.push_sub(name);
+                self.push_sub(name);
                 Some(name)
             }
         }
@@ -2370,7 +1983,7 @@ impl<'a> Parser<'a> {
         }
         if self.function_prefix() {
             let sym = self.parse_prefixed_function(const_qual, volatile_qual, restrict_qual)?;
-            self.d.push_sub(sym);
+            self.push_sub(sym);
             return Some(sym);
         }
         let inner = self.parse_type()?;
@@ -2386,7 +1999,7 @@ impl<'a> Parser<'a> {
             (false, false, false) => return None,
         };
         let sym = self.d.wrap_cv(inner, text)?;
-        self.d.push_sub(sym);
+        self.push_sub(sym);
         Some(sym)
     }
 
@@ -2404,15 +2017,12 @@ impl<'a> Parser<'a> {
             return None;
         };
         let sym = self.prefixed(kind, true)?;
-        self.d.push_sub(sym);
+        self.push_sub(sym);
         Some(sym)
     }
 
     fn parse_thunk(&mut self, covariant: bool) -> Option<Sym> {
-        self.enter()?;
-        let parsed = self.parse_thunk_inner(covariant);
-        self.leave();
-        parsed
+        self.nested(|parser| parser.parse_thunk_inner(covariant))
     }
 
     fn parse_thunk_inner(&mut self, covariant: bool) -> Option<Sym> {
@@ -2475,9 +2085,7 @@ impl<'a> Parser<'a> {
             if !(ty.start == start + 9 && ty.end as usize == self.d.buf.len()) {
                 self.d.append_range(ty);
             }
-            let mut sym = Sym::span(start, self.d.buf.len() as u32);
-            sym.is_ctor = true;
-            return Some(sym);
+            return Some(Sym::span(start, self.d.buf.len() as u32).with(CTOR));
         }
         if self.starts_with(b"li") {
             self.pos += 2;
@@ -2563,18 +2171,7 @@ impl<'a> Parser<'a> {
                 let start = self.d.buf.len() as u32;
                 let mut first = true;
                 while self.peek().is_some_and(|byte| byte != b'E') {
-                    let mark = self.d.buf.len() as u32;
-                    if !first {
-                        self.d.append(b", ");
-                    }
-                    let cursor = self.d.buf.len() as u32;
-                    let ty = self.parse_type()?;
-                    if ty.empty_pack {
-                        self.d.truncate(mark);
-                        continue;
-                    }
-                    first = false;
-                    self.d.place_at_cursor(ty, cursor)?;
+                    self.parse_list_item(&mut first, Self::parse_type)?;
                 }
                 if first {
                     return None;
@@ -2599,7 +2196,7 @@ impl<'a> Parser<'a> {
             return None;
         }
         let ret = self.parse_type()?;
-        if ret.suffix != NO_DECL {
+        if ret.is_declarator() {
             return None;
         }
         let ret = self.d.editable(ret);
@@ -2620,18 +2217,7 @@ impl<'a> Parser<'a> {
                 if matches!(self.peek(), Some(b'R' | b'O')) && self.peek_at(1) == Some(b'E') {
                     break;
                 }
-                let mark = self.d.buf.len() as u32;
-                if !first {
-                    self.d.append(b", ");
-                }
-                let cursor = self.d.buf.len() as u32;
-                let param = self.parse_type()?;
-                if param.empty_pack {
-                    self.d.truncate(mark);
-                    continue;
-                }
-                first = false;
-                self.d.place_at_cursor(param, cursor)?;
+                self.parse_list_item(&mut first, Self::parse_type)?;
             }
         }
         let ref_qual = if self.peek() == Some(b'R') && self.peek_at(1) == Some(b'E') {
@@ -2676,9 +2262,7 @@ impl<'a> Parser<'a> {
             2 => self.d.append(b" &&"),
             _ => {}
         }
-        let mut sym = Sym::span(ret.start, self.d.buf.len() as u32);
-        sym.suffix = suffix;
-        Some(sym)
+        Some(Sym::span(ret.start, self.d.buf.len() as u32).with_suffix(suffix))
     }
 
     fn parse_expression_template_arg(&mut self) -> Option<Sym> {
@@ -2693,10 +2277,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_expr(&mut self) -> Option<Expr> {
-        self.enter()?;
-        let parsed = self.parse_expr_parts();
-        self.leave();
-        parsed
+        self.nested(Self::parse_expr_parts)
     }
 
     fn parse_expr_parts(&mut self) -> Option<Expr> {
@@ -2807,10 +2388,7 @@ impl<'a> Parser<'a> {
 
     fn prefix_in_place(&mut self, sym: Sym, prefix: &[u8]) -> Option<Sym> {
         self.d.insert_at(sym.start, prefix);
-        let mut sym = shift_local(sym, sym.start, prefix.len() as u32);
-        // `insert_at` pushed the name past the prefix. Keep the prefix in the span.
-        sym.start -= prefix.len() as u32;
-        Some(sym)
+        Some(sym.prefixed(prefix.len() as u32))
     }
 
     fn subexpr(&mut self, expr: Expr) -> Sym {
@@ -2820,380 +2398,6 @@ impl<'a> Parser<'a> {
         let sym = self.d.editable(expr.sym);
         self.d.insert_at(sym.start, b"(");
         self.d.append(b")");
-        let mut sym = shift_local(sym, sym.start, 1);
-        sym.start -= 1;
-        sym.set_end(self.d.buf.len() as u32)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::Demangler;
-    use super::demangle_owned;
-
-    fn expect(mangled: &str, demangled: &str) {
-        pretty_assertions::assert_eq!(
-            demangle_owned(mangled).as_deref(),
-            Some(demangled),
-            "{mangled}"
-        );
-    }
-
-    #[test]
-    fn demangles() {
-        expect("_ZN3Foo3barEv", "Foo::bar");
-        expect("_Z3foov", "foo");
-        expect("_Z12_GLOBAL__N_1", "(anonymous namespace)");
-        expect("_ZN12_GLOBAL__N_13fooEv", "(anonymous namespace)::foo");
-        expect(
-            "_ZN3Foo12_GLOBAL__N_13barEv",
-            "Foo::(anonymous namespace)::bar",
-        );
-        expect(
-            "_ZN12_GLOBAL__N_112_GLOBAL__N_11xEv",
-            "(anonymous namespace)::(anonymous namespace)::x",
-        );
-        expect("_ZTVN3Foo3BarE", "{vtable(Foo::Bar)}");
-        expect("_ZN3FooIiLm4EE3barEv", "Foo<int, (unsigned long)4>::bar");
-        expect(
-            "_ZNSt6vectorIiE9push_backERKi",
-            "std::vector<int>::push_back",
-        );
-        expect(
-            "_ZNSt6vectorIS_IiEE4sizeEv",
-            "std::vector<std::vector<int> >::size",
-        );
-        expect("_ZN3FooC1Ev", "Foo::Foo");
-        expect("_ZN3FooD1Ev", "Foo::~Foo");
-        expect("_ZNK3Foo3barEv", "Foo::bar");
-        expect("_ZN3FooUt_3barEv", "Foo::{unnamed type#1}::bar");
-        expect("_ZZN3Foo3barEvE3baz", "Foo::bar()::baz");
-        expect("_ZZN3FooC1EDnE3bar", "Foo::Foo(std::nullptr_t)::bar");
-        expect("_ZN3FooUlvE_3barEv", "Foo::{lambda()#1}::bar");
-        expect("_ZN3FooUlvE_clEv", "Foo::{lambda()#1}::operator()");
-        expect("_ZN3FooUlT_E_clEi", "Foo::{lambda(auto)#1}::operator()");
-        expect(
-            "_ZN3FooUlT_T0_E_clEii",
-            "Foo::{lambda(auto, auto)#1}::operator()",
-        );
-        expect("_ZN3FooUlPT_E_clEPi", "Foo::{lambda(auto*)#1}::operator()");
-        expect(
-            "_ZN3FooUlRKT_E_clERKi",
-            "Foo::{lambda(auto const&)#1}::operator()",
-        );
-        expect(
-            "_ZN3FooUlSt6vectorIT_EE_clEv",
-            "Foo::{lambda(std::vector<auto>)#1}::operator()",
-        );
-        expect("_ZN3Foo3barIiEUlT_E_Ev", "Foo::bar<int>::{lambda(auto)#1}");
-        expect(
-            "_ZZN3Foo3barEvENUlT_E_4callEv",
-            "Foo::bar()::{lambda(auto)#1}::call",
-        );
-        expect("_ZZN3Foo3barIiE3bazET_E1x", "Foo::bar<int>::baz(int)::x");
-        expect("_ZN3FooaSERS_", "Foo::operator=");
-        expect("_ZN3FoonwEm", "Foo::operator new");
-        expect("_ZN3FoocviEv", "Foo::operator int");
-        expect("_ZNO3Foo3barEv", "Foo::bar &&");
-        expect("_ZZNK3Foo3barEvE3baz", "Foo::bar() const::baz");
-        expect(
-            "_ZZN3Foo3barEvENKUlvE_clEv",
-            "Foo::bar()::{lambda()#1}::operator() const",
-        );
-        expect(
-            "_ZThn8_N3Foo3barEv",
-            "{virtual override thunk({offset(-8)}, Foo::bar)}",
-        );
-        expect(
-            "_ZTcv0_n16_h8_N3Foo3barEv",
-            "{virtual override thunk({virtual offset(0, -16)}, {offset(8)}, Foo::bar)}",
-        );
-        expect("_Z1fIN3Foo3BarERKS1_Ev", "f<Foo::Bar, Foo::Bar const&>");
-        expect(
-            "_ZGVZN3Foo3barEvE3baz",
-            "guard variable for Foo::bar()::baz",
-        );
-        expect(
-            "_ZN3Foo3barIZN3Bar3bazIcEEvRNS_4ListIT_EEEUlvE_EEv",
-            "Foo::bar<Bar::baz<char>(Foo::List<char>&)::{lambda()#1}>",
-        );
-        expect("_ZN3Foo5applyIJ3Bar3BazEEEv", "Foo::apply<Bar, Baz>");
-        expect("_Z1fIA_cEv", "f<char []>");
-        expect("_Z1fIA10_iEv", "f<int [10]>");
-        expect("_Z1fIRA12_KcEv", "f<char const (&) [12]>");
-        expect("_Z1fIPFbRKiS1_EEv", "f<bool (*)(int const&, int const&)>");
-        expect("_Z1fIM3FooFvvEE", "f<void (Foo::*)()>");
-        expect("_Z1fIM3FooKFbvEE", "f<bool (Foo::*)() const>");
-        expect("_Z1fIM3FooFiEE", "f<int (Foo::*)()>");
-        expect("_Z1fIM3FooFiiEE", "f<int (Foo::*)(int)>");
-        expect("_Z1fIM3FooiE", "f<int Foo::*>");
-        expect(
-            "_ZTIMN4llvm4json6ObjectEKFSt8optionalINS_9StringRefEES3_E",
-            "typeinfo for std::optional<llvm::StringRef> (llvm::json::Object::*)(llvm::StringRef) const",
-        );
-        expect("_Z1fIXadL_ZN3Foo3barEiEEEv", "f<&Foo::bar(int)>");
-        expect("_Z1fIXgtLi1ELi2EEEv", "f<((1)>(2))>");
-        expect("_ZN3FooD0B8nn180100Ev", "Foo::~Foo[abi:nn180100]");
-        expect("_ZN3Foo3barB3abcEv", "Foo::bar[abi:abc]");
-    }
-
-    #[test]
-    fn reuses_its_buffers() {
-        let mut demangler = Demangler::new();
-        let first = demangler.demangle("_ZN3Foo3barEv").unwrap().to_string();
-        let second = demangler.demangle("_ZN3FooC1Ev").unwrap().to_string();
-        assert_eq!(first, "Foo::bar");
-        assert_eq!(second, "Foo::Foo");
-        expect(
-            "_ZNSt6vectorIS_IiEE4sizeEv",
-            "std::vector<std::vector<int> >::size",
-        );
-    }
-
-    #[test]
-    fn rejects_what_it_does_not_implement() {
-        assert_eq!(demangle_owned("malloc"), None);
-        assert_eq!(demangle_owned("_RNvC3foo3bar"), None);
-        assert_eq!(demangle_owned("_ZN3Foov1abcE"), None);
-        assert_eq!(demangle_owned("_ZN3Foo5valueE"), None);
-        assert_eq!(demangle_owned("_ZN13_$LT$test$GT$E"), None);
-        assert_eq!(demangle_owned("_ZN3foo3bar17h0123456789abcdefE"), None);
-        assert_eq!(demangle_owned("_ZN3foo3barE.llvm.1234"), None);
-        assert_eq!(demangle_owned("__ZN3foo3barE"), None);
-        assert_eq!(demangle_owned("ZN3foo3barE"), None);
-        assert_eq!(demangle_owned("_ZN3foo3barE.cold"), None);
-        assert_eq!(demangle_owned("_ZN3fooE.llvm.12G"), None);
-        assert_eq!(demangle_owned("_ZN12_GLOBAL__N_1E"), None);
-        assert_eq!(demangle_owned("_ZN12_GLOBAL__N_13fooE"), None);
-    }
-
-    #[test]
-    fn preserves_rust_legacy_rejection() {
-        let cases = [
-            ("_ZN3Foo3barEv", Some("Foo::bar")),
-            ("_ZN3foo3barEv.llvm.1234", Some("foo::bar")),
-            ("_ZN3foo3barEv.cold", Some("foo::bar")),
-            ("__ZN3foo3barEv", Some("foo::bar")),
-            ("_ZNK3Foo3barE", Some("Foo::bar")),
-            ("_ZNR3Foo3barE", Some("Foo::bar &")),
-            ("_ZNH3FooE", Some("Foo")),
-            ("_ZN3Foo3barB3abcE", Some("Foo::bar[abi:abc]")),
-            ("_ZTVN3FooE", Some("{vtable(Foo)}")),
-            ("_ZN6.llvm.E", Some(".llvm.")),
-            ("_ZN6.llvm.EE", Some(".llvm.")),
-            ("_ZN3fooM3barE", Some("foo::bar")),
-            ("_ZNL3fooE", Some("foo")),
-            ("_ZN3fooE@@LLVM_21.1", Some("foo")),
-            ("_ZN3fooEi.llvm.AB", Some("foo")),
-            ("_ZNSt3fooE", Some("std::foo")),
-            ("_ZN3fooC1Ev", Some("foo::foo")),
-            ("_ZN3FooIiE3barEv", Some("Foo<int>::bar")),
-            (
-                "_ZN12_GLOBAL__N_13fooEv",
-                Some("(anonymous namespace)::foo"),
-            ),
-            ("_ZN3fooE.llvm.not.llvm.AB", None),
-            ("_ZN3fooEv.llvm.ZZ.llvm.AB", Some("foo")),
-        ];
-        for (symbol, expected) in cases {
-            if let Some(expected) = expected {
-                expect(symbol, expected);
-            } else {
-                assert!(demangle_owned(symbol).is_none(), "{symbol}");
-            }
-            if super::is_rust_legacy_symbol(symbol) {
-                assert!(expected.is_none(), "{symbol}");
-            }
-        }
-        let utf = format!("_ZN{}föoE", "föo".len());
-        expect(&utf, "föo");
-        assert!(!super::is_rust_legacy_symbol(&utf));
-    }
-    #[test]
-    fn limits_argument_pack_depth() {
-        let mut demangler = Demangler::new();
-        let depth = super::MAX_DEPTH as usize * 2;
-        let name = format!("_Z1fI{}i{}Evv", "J".repeat(depth), "E".repeat(depth));
-        assert!(demangler.demangle(&name).is_none());
-        expect("_Z1fIJiEEvv", "f<int>");
-    }
-
-    #[test]
-    fn nested_pack_expansions_are_not_exponential() {
-        let name = format!("_Z1fI{}iEvv", "Dp".repeat(100));
-        expect(&name, &format!("f<int{}>", "...".repeat(100)));
-    }
-
-    #[test]
-    fn expands_parameter_packs() {
-        expect("_ZZ1fIJicEEvDpT_E1x", "f<int, char>(int, char)::x");
-        expect("_ZZ1fIJiEEvDpT_E1x", "f<int>(int)::x");
-        expect("_ZZ1fIJEEvDpT_E1x", "f<>()::x");
-        expect("_ZZ1gIJicEEvDpPT_E1x", "g<int, char>(int*, char*)::x");
-        expect("_ZZ1gIJicEEvDpOT_E1x", "g<int, char>(int&&, char&&)::x");
-        expect("_ZZ1gIJEEvDpPT_E1x", "g<>()::x");
-        expect("_ZZ1hIJicEEv1AIJDpT_EEE1x", "h<int, char>(A<int, char>)::x");
-        expect("_ZZ1hIJEEv1AIJDpT_EEE1x", "h<>(A<>)::x");
-        expect(
-            "_ZZ1kIJicEEv1AIJDpPT_EEE1x",
-            "k<int, char>(A<int*, char*>)::x",
-        );
-        expect("_ZZ1kIJEEv1AIJDpPT_EEE1x", "k<>(A<>)::x");
-        expect("_ZZ1mIJicEEvDpT_iE1x", "m<int, char>(int, char, int)::x");
-        expect("_ZZ1mIJEEvDpT_iE1x", "m<>(int)::x");
-        expect("_ZZ1nIJicEEviDpT_E1x", "n<int, char>(int, int, char)::x");
-        expect("_ZZ1nIJEEviDpT_E1x", "n<>(int)::x");
-        expect("_ZZ1fIJicEEv1AIDpT_EE1x", "f<int, char>(A<int, char>)::x");
-        expect("_ZZ1fIiEvDpiE1x", "f<int>(int...)::x");
-        expect(
-            "_ZZ1fIJicEEvDpRKT_E1x",
-            "f<int, char>(int const&, char const&)::x",
-        );
-        expect("_ZN3Foo5applyIJ3Bar3BazEEEv", "Foo::apply<Bar, Baz>");
-    }
-
-    #[test]
-    fn empty_pack_expansion_keeps_substitution_numbers() {
-        expect("_ZZ1fIJEEvDp1AIT_E1B1C1DS0_E1x", "f<>(B, C, D, A)::x");
-        expect("_ZZ1fIJEEvDp1AIT_E1B1C1DS4_E1x", "f<>(B, C, D, B)::x");
-        expect("_ZZ1fIJEEvDpN1A1BIT_EENS1_IcEEE1x", "f<>(A::B<char>)::x");
-        // `N::M::A` extends the text of the parameter before it.
-        expect("_ZZ1fIJEEvN1N1MEDpNS1_1AIT_EEE1x", "f<>(N::M)::x");
-        expect(
-            "_ZZ1fIJEEvN1N1MEDpNS1_1AIT_EES2_E1x",
-            "f<>(N::M, N::M::A)::x",
-        );
-    }
-
-    #[test]
-    fn literal_of_dependent_type_keeps_its_cast() {
-        expect("_ZZ1fIiEv1AILT_3EEE1x", "f<int>(A<(int)3>)::x");
-        expect("_ZZ1fIbEv1AILT_1EEE1x", "f<bool>(A<(bool)1>)::x");
-        expect("_ZZ1fIdEv1AILT_3ff0EEE1x", "f<double>(A<(double)3ff0>)::x");
-        expect(
-            "_ZZ1fIJidEEvDp1AILT_3EEE1x",
-            "f<int, double>(A<(int)3>, A<(double)3>)::x",
-        );
-        expect("_Z1fIL3int5ES0_Evv", "f<(int)5, int>");
-    }
-
-    #[test]
-    fn pack_expansion_keeps_earlier_substitutions() {
-        expect(
-            "_ZZ1fIJidfcEEvDpN1A1BIT_EENS1_IcEEE1x",
-            "f<int, double, float, char>(A::B<int>, A::B<double>, A::B<float>, A::B<char>, A::B<char>)::x",
-        );
-    }
-
-    #[test]
-    fn limits_thunk_depth() {
-        let mut demangler = Demangler::new();
-        let name = format!("_Z{}1fv", "Th0_".repeat(super::MAX_DEPTH as usize * 2));
-        assert!(demangler.demangle(&name).is_none());
-        expect("_ZTh0_1fv", "{virtual override thunk({offset(0)}, f)}");
-    }
-    #[test]
-    fn rejects_out_of_bounds_source_name_lengths() {
-        let mut demangler = Demangler::new();
-        for name in [
-            format!("_Z{}", usize::MAX),
-            format!("_Z{}x", usize::MAX - 1),
-            "_Z4foo".to_owned(),
-            "_Z0".to_owned(),
-        ] {
-            assert_eq!(demangler.demangle(&name), None, "{name}");
-        }
-        expect("_Z3foo", "foo");
-    }
-    #[test]
-    fn preserves_pointer_declarator_order() {
-        expect("_Z1fIJRPFvvEEEvv", "f<void (*&)()>");
-        expect("_Z1fIJRKPFvvEEEvv", "f<void (* const&)()>");
-        expect("_Z1fIJOPFvvEEEvv", "f<void (*&&)()>");
-        expect("_Z1fIJPPFvvEEEvv", "f<void (**)()>");
-        expect("_Z1fIJRPA3_iEEvv", "f<int (*&) [3]>");
-    }
-    #[test]
-    fn preserves_expression_parentheses() {
-        expect("_Z1fIXplLi1ELi2EEEvv", "f<(1)+(2)>");
-        expect("_Z1fIXngLi1EEEvv", "f<-(1)>");
-        expect("_Z1fIXmlplLi1ELi2ELi3EEEvv", "f<((1)+(2))*(3)>");
-        expect(
-            "_ZZ4exprILi2EEv1AIXplT_Li1EEEE3var",
-            "expr<2>(A<(2)+(1)>)::var",
-        );
-    }
-    #[test]
-    fn qualifies_complete_nested_types() {
-        expect(
-            "_Z1fIJN3Foo3BarENS1_3BazERKS2_EEvv",
-            "f<Foo::Bar, Foo::Bar::Baz, Foo::Bar::Baz const&>",
-        );
-        expect(
-            "_Z1fIN3Foo3BarENS1_3BazERKS2_Ev",
-            "f<Foo::Bar, Foo::Bar::Baz, Foo::Bar::Baz const&>",
-        );
-        expect(
-            "_Z1fIN3Foo3BarENS1_3BazERS2_Ev",
-            "f<Foo::Bar, Foo::Bar::Baz, Foo::Bar::Baz&>",
-        );
-        expect(
-            "_Z1fIN3Foo3BarENS1_3BazEPS2_Ev",
-            "f<Foo::Bar, Foo::Bar::Baz, Foo::Bar::Baz*>",
-        );
-        expect(
-            "_Z1fIN3Foo3BarENS1_3BazERVKS2_Ev",
-            "f<Foo::Bar, Foo::Bar::Baz, Foo::Bar::Baz const volatile&>",
-        );
-        expect(
-            "_Z1fIN3Foo3BarENS1_IiE3BazERKS3_Ev",
-            "f<Foo::Bar, Foo::Bar<int>::Baz, Foo::Bar<int>::Baz const&>",
-        );
-    }
-    #[test]
-    fn prints_exception_specifications() {
-        expect(
-            "_ZN4llvm8erase_ifINSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEPDoFiiEEEvRT_T0_",
-            "llvm::erase_if<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, int (*)(int) noexcept>",
-        );
-        expect("_Z1fIPDoFiiEE", "f<int (*)(int) noexcept>");
-        expect("_ZZ1fPDoFiiEE1x", "f(int (*)(int) noexcept)::x");
-        expect("_Z1fIPDOLb1EEFiiEE", "f<int (*)(int) noexcept(true)>");
-        expect("_ZZ1fPDOLb1EEFiiEE1x", "f(int (*)(int) noexcept(true))::x");
-        expect("_Z1fIPDwiEFvvEE", "f<void (*)() throw(int)>");
-        expect("_Z1fIPDwiiEFvvEE", "f<void (*)() throw(int, int)>");
-        expect("_Z1fIKDoFvvEE", "f<void () noexcept const>");
-        expect("_Z1fIM3FooKDoFvvEE", "f<void (Foo::*)() noexcept const>");
-        expect("_Z1fIM3FooKDoFvvREE", "f<void (Foo::*)() noexcept const &>");
-        expect("_Z1fIPDoFvvREE", "f<void (*)() noexcept &>");
-        expect("_Z1fIRDoFvvEE", "f<void (&)() noexcept>");
-        expect("_Z1fIPKDwiEFvvEE", "f<void (*)() throw(int) const>");
-        expect("_Z1fIPDxFvvEE", "f<void (*)() transaction_safe>");
-        expect("_Z1fIPDoDxFvvEE", "f<void (*)() transaction_safe noexcept>");
-    }
-
-    #[test]
-    fn keeps_qualifiers_on_member_function_types() {
-        expect("_Z1fIJM1DKFvN1N1TEEEEvv", "f<void (D::*)(N::T) const>");
-        expect("_Z1fIJM1DVFvN1N1TEEEEvv", "f<void (D::*)(N::T) volatile>");
-        expect(
-            "_Z1fIJM1DVKFvN1N1TEEEEvv",
-            "f<void (D::*)(N::T) const volatile>",
-        );
-        expect("_Z1fIJM1DFvN1N1TEREEEvv", "f<void (D::*)(N::T) &>");
-        expect("_Z1fIJM1DKFvN1N1TEOEEEvv", "f<void (D::*)(N::T) const &&>");
-        expect(
-            "_Z1fIJM1DKFvKN1N1TEEEEvv",
-            "f<void (D::*)(N::T const) const>",
-        );
-    }
-    #[test]
-    fn preserves_literal_operator_names() {
-        expect("_Zli4_fooe", "operator\"\" _foo");
-        expect("_ZN1Nli4_fooEe", "N::operator\"\" _foo");
-        expect(
-            "_Zli4_numIJLc49ELc50EEEiv",
-            "operator\"\" _num<(char)49, (char)50>",
-        );
+        sym.prefixed(1).set_end(self.d.buf.len() as u32)
     }
 }
