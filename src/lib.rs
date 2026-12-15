@@ -1478,6 +1478,7 @@ impl<'a> Parser<'a> {
             if self.peek() == Some(b'Q') {
                 return None;
             }
+            // `parse_list_item`, written out. Sharing it slows this loop down measurably.
             let mark = self.d.buf.len() as u32;
             if !first {
                 self.d.append(b", ");
@@ -1508,6 +1509,29 @@ impl<'a> Parser<'a> {
         Some((start, self.d.buf.len() as u32))
     }
 
+    /// Write one item of a comma-separated list at the tail. `first` clears once one is printed.
+    ///
+    /// An empty pack prints nothing, not even its separator.
+    fn parse_list_item(
+        &mut self,
+        first: &mut bool,
+        parse: impl FnOnce(&mut Self) -> Option<Sym>,
+    ) -> Option<Sym> {
+        let mark = self.d.buf.len() as u32;
+        if !*first {
+            self.d.append(b", ");
+        }
+        let cursor = self.d.buf.len() as u32;
+        let item = parse(self)?;
+        if item.empty_pack {
+            self.d.detach_tail(cursor)?;
+            self.d.truncate(mark);
+            return Some(Sym::blank(mark));
+        }
+        *first = false;
+        self.d.place_at_cursor(item, cursor)
+    }
+
     #[inline(always)]
     fn parse_template_arg(&mut self) -> Option<Sym> {
         let sym = match self.peek() {
@@ -1530,22 +1554,13 @@ impl<'a> Parser<'a> {
         let mut elements = Vec::new();
         let mut first = true;
         while self.peek() != Some(b'E') {
-            let mark = self.d.buf.len() as u32;
-            if !first {
-                self.d.append(b", ");
-            }
-            let cursor = self.d.buf.len() as u32;
-            let arg = self.parse_template_arg()?;
-            let arg = self.d.place_at_cursor(arg, cursor)?;
+            let arg = self.parse_list_item(&mut first, Self::parse_template_arg)?;
             if arg.empty_pack {
-                self.d.detach_tail(cursor)?;
-                self.d.truncate(mark);
                 continue;
             }
             if arg.end as usize != self.d.buf.len() {
                 return None;
             }
-            first = false;
             elements.push(arg);
         }
         self.in_arg_pack = saved;
@@ -1643,19 +1658,7 @@ impl<'a> Parser<'a> {
         } else {
             let mut first = true;
             while self.peek() != Some(b'E') {
-                let mark = self.d.buf.len() as u32;
-                if !first {
-                    self.d.append(b", ");
-                }
-                let cursor = self.d.buf.len() as u32;
-                let ty = self.parse_type()?;
-                if ty.empty_pack {
-                    self.d.detach_tail(cursor)?;
-                    self.d.truncate(mark);
-                    continue;
-                }
-                first = false;
-                self.d.place_at_cursor(ty, cursor)?;
+                self.parse_list_item(&mut first, Self::parse_type)?;
             }
         }
         self.eat(b'E')?;
@@ -2284,19 +2287,7 @@ impl<'a> Parser<'a> {
                 let start = self.d.buf.len() as u32;
                 let mut first = true;
                 while self.peek().is_some_and(|byte| byte != b'E') {
-                    let mark = self.d.buf.len() as u32;
-                    if !first {
-                        self.d.append(b", ");
-                    }
-                    let cursor = self.d.buf.len() as u32;
-                    let ty = self.parse_type()?;
-                    if ty.empty_pack {
-                        self.d.detach_tail(cursor)?;
-                        self.d.truncate(mark);
-                        continue;
-                    }
-                    first = false;
-                    self.d.place_at_cursor(ty, cursor)?;
+                    self.parse_list_item(&mut first, Self::parse_type)?;
                 }
                 if first {
                     return None;
@@ -2342,19 +2333,7 @@ impl<'a> Parser<'a> {
                 if matches!(self.peek(), Some(b'R' | b'O')) && self.peek_at(1) == Some(b'E') {
                     break;
                 }
-                let mark = self.d.buf.len() as u32;
-                if !first {
-                    self.d.append(b", ");
-                }
-                let cursor = self.d.buf.len() as u32;
-                let param = self.parse_type()?;
-                if param.empty_pack {
-                    self.d.detach_tail(cursor)?;
-                    self.d.truncate(mark);
-                    continue;
-                }
-                first = false;
-                self.d.place_at_cursor(param, cursor)?;
+                self.parse_list_item(&mut first, Self::parse_type)?;
             }
         }
         let ref_qual = if self.peek() == Some(b'R') && self.peek_at(1) == Some(b'E') {
