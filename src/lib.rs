@@ -1853,6 +1853,7 @@ impl<'a> Parser<'a> {
         Some((start, self.d.buf.len() as u32))
     }
 
+    #[inline(always)]
     fn parse_template_arg(&mut self) -> Option<Sym> {
         let sym = match self.peek() {
             Some(b'X') => self.parse_expression_template_arg()?,
