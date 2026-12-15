@@ -943,6 +943,18 @@ enum Glue<'a> {
     Sym(Sym),
 }
 
+/// A `Dp` whose pattern is being printed.
+#[derive(Clone, Copy)]
+struct Expansion {
+    /// Pack parameters resolve to this element.
+    index: usize,
+    /// Length of the first pack that the pattern referenced.
+    len: Option<usize>,
+}
+
+/// State of one symbol.
+///
+/// Any `None` abandons the symbol, so nothing here needs restoring on failure.
 struct Parser<'a> {
     d: &'a mut Demangler,
     input: &'a [u8],
@@ -950,11 +962,7 @@ struct Parser<'a> {
     depth: u32,
     /// Inside `J...E`. An unexpanded pack expansion prints no extra `...`.
     in_arg_pack: bool,
-    /// `Dp` is reprinting its pattern. Pack parameters resolve to `pack_index`.
-    expanding: bool,
-    pack_index: usize,
-    /// Length of the first pack referenced while `expanding`. `None` if there is none.
-    expand_len: Option<usize>,
+    expansion: Option<Expansion>,
     /// Record substitutions. Later copies of a pack pattern leave this off.
     record_subs: bool,
     /// Inside a lambda signature. `T_` there is that lambda's `auto`.
@@ -980,9 +988,7 @@ impl<'a> Parser<'a> {
             pos,
             depth: 0,
             in_arg_pack: false,
-            expanding: false,
-            pack_index: 0,
-            expand_len: None,
+            expansion: None,
             record_subs: true,
             in_lambda_sig: false,
             show_params: false,
@@ -993,16 +999,24 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn enter(&mut self) -> Option<()> {
+    /// Run `parse` one level deeper, within [`MAX_DEPTH`].
+    fn nested<T>(&mut self, parse: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
         if self.depth >= MAX_DEPTH {
             return None;
         }
         self.depth += 1;
-        Some(())
+        // Return `parsed` as it is. Rewrapping a `Sym` here costs a copy at every level.
+        let parsed = parse(self);
+        self.depth -= 1;
+        parsed
     }
 
-    fn leave(&mut self) {
-        self.depth -= 1;
+    /// Run `parse` on something that must not take the enclosing function's cv-qualifiers.
+    fn undeferred<T>(&mut self, parse: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
+        let saved = std::mem::take(&mut self.defer_depth);
+        let parsed = parse(self);
+        self.defer_depth = saved;
+        parsed
     }
 
     fn peek(&self) -> Option<u8> {
@@ -1188,21 +1202,11 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_name(&mut self) -> Option<Sym> {
-        self.enter()?;
-        let parsed = if self.peek() == Some(b'N') {
-            self.parse_nested_name()
-        } else if self.peek() == Some(b'Z') {
-            self.parse_local_name()
-        } else {
-            // An unscoped name's template arguments are not the encoding's qualifiers.
-            let saved = self.defer_depth;
-            self.defer_depth = 0;
-            let parsed = self.parse_unscoped_name();
-            self.defer_depth = saved;
-            parsed
-        };
-        self.leave();
-        parsed
+        self.nested(|parser| match parser.peek() {
+            Some(b'N') => parser.parse_nested_name(),
+            Some(b'Z') => parser.parse_local_name(),
+            _ => parser.undeferred(Self::parse_unscoped_name),
+        })
     }
 
     fn parse_unscoped_name(&mut self) -> Option<Sym> {
@@ -1456,14 +1460,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_template_args(&mut self, tag: bool) -> Option<(u32, u32)> {
-        self.enter()?;
-        // Argument types must not take the enclosing function's cv-qualifiers.
-        let saved = self.defer_depth;
-        self.defer_depth = 0;
-        let parsed = self.parse_template_args_inner(tag);
-        self.defer_depth = saved;
-        self.leave();
-        parsed
+        self.nested(|parser| parser.undeferred(|parser| parser.parse_template_args_inner(tag)))
     }
 
     fn parse_template_args_inner(&mut self, tag: bool) -> Option<(u32, u32)> {
@@ -1522,17 +1519,13 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_arg_pack(&mut self) -> Option<Sym> {
-        self.enter()?;
-        let parsed = self.parse_arg_pack_inner();
-        self.leave();
-        parsed
+        self.nested(Self::parse_arg_pack_inner)
     }
 
     fn parse_arg_pack_inner(&mut self) -> Option<Sym> {
         self.eat(b'J')?;
         let start = self.d.buf.len() as u32;
-        let saved = self.in_arg_pack;
-        self.in_arg_pack = true;
+        let saved = std::mem::replace(&mut self.in_arg_pack, true);
         let mut elements = Vec::new();
         let mut first = true;
         while self.peek() != Some(b'E') {
@@ -1541,20 +1534,13 @@ impl<'a> Parser<'a> {
                 self.d.append(b", ");
             }
             let cursor = self.d.buf.len() as u32;
-            let Some(arg) = self.parse_template_arg() else {
-                self.in_arg_pack = saved;
-                return None;
-            };
-            let Some(arg) = self.d.place_at_cursor(arg, cursor) else {
-                self.in_arg_pack = saved;
-                return None;
-            };
+            let arg = self.parse_template_arg()?;
+            let arg = self.d.place_at_cursor(arg, cursor)?;
             if arg.empty_pack {
                 self.d.truncate(mark);
                 continue;
             }
             if arg.end as usize != self.d.buf.len() {
-                self.in_arg_pack = saved;
                 return None;
             }
             first = false;
@@ -1576,20 +1562,17 @@ impl<'a> Parser<'a> {
     fn parse_pack_expansion(&mut self) -> Option<Sym> {
         self.pos += 2;
         let pattern = self.pos;
-        let outer_expanding = self.expanding;
-        let outer_index = self.pack_index;
+        let outer = self.expansion.replace(Expansion {
+            index: 0,
+            len: None,
+        });
         let outer_record = self.record_subs;
-        let outer_len = self.expand_len;
-        let outer_edit = self.d.lowest_edit;
+        let outer_edit = std::mem::replace(&mut self.d.lowest_edit, u32::MAX);
 
         let start = self.d.buf.len() as u32;
-        self.expanding = true;
-        self.pack_index = 0;
-        self.expand_len = None;
-        self.d.lowest_edit = u32::MAX;
         let first = self.parse_type()?;
 
-        let sym = match self.expand_len {
+        let sym = match self.expansion?.len {
             None if self.in_arg_pack || first.empty_pack => first,
             None => self.d.append_suffix(first, "..."),
             Some(0) => {
@@ -1615,8 +1598,7 @@ impl<'a> Parser<'a> {
                 for index in 1..len {
                     self.d.append(b", ");
                     self.pos = pattern;
-                    self.pack_index = index;
-                    self.expand_len = None;
+                    self.expansion = Some(Expansion { index, len: None });
                     let cursor = self.d.buf.len() as u32;
                     let sym = self.parse_type()?;
                     self.d.place_at_cursor(sym, cursor)?;
@@ -1624,10 +1606,8 @@ impl<'a> Parser<'a> {
                 Sym::span(start, self.d.buf.len() as u32)
             }
         };
-        self.expanding = outer_expanding;
-        self.pack_index = outer_index;
+        self.expansion = outer;
         self.record_subs = outer_record;
-        self.expand_len = outer_len;
         self.d.lowest_edit = self.d.lowest_edit.min(outer_edit);
         Some(sym)
     }
@@ -1636,14 +1616,9 @@ impl<'a> Parser<'a> {
         self.pos += 2;
         let start = self.d.buf.len() as u32;
         self.d.append(b"{lambda(");
-        let saved_depth = self.defer_depth;
-        self.defer_depth = 0;
-        let saved_lambda = self.in_lambda_sig;
-        self.in_lambda_sig = true;
-        let params = self.parse_lambda_params();
-        self.in_lambda_sig = saved_lambda;
-        self.defer_depth = saved_depth;
-        params?;
+        let saved = std::mem::replace(&mut self.in_lambda_sig, true);
+        self.undeferred(Self::parse_lambda_params)?;
+        self.in_lambda_sig = saved;
         let number = if matches!(self.peek(), Some(b'0'..=b'9')) {
             Some(self.parse_number()?)
         } else {
@@ -1694,10 +1669,9 @@ impl<'a> Parser<'a> {
     /// omits parameter lists.
     fn parse_encoding_with_params(&mut self) -> Option<Sym> {
         // This encoding's template parameters stay in scope when the name is used as a type.
-        let saved_types = self.type_depth;
-        self.type_depth = 0;
+        let saved = std::mem::take(&mut self.type_depth);
         let parsed = self.parse_encoding_body();
-        self.type_depth = saved_types;
+        self.type_depth = saved;
         parsed
     }
 
@@ -1707,55 +1681,41 @@ impl<'a> Parser<'a> {
         }
         self.defer_depth += 1;
         let seen = self.defer_depth;
-        let name = self.parse_name();
+        let name = self.parse_name()?;
         if self.defer_depth == seen {
             self.defer_depth -= 1;
         }
-        let name = name?;
         if self.at_encoding_end() {
             return Some(self.d.apply_name_qualifiers(name, self.show_params));
         }
         if name.ends_with_template && !name.is_ctor {
-            let saved = self.defer_depth;
-            self.defer_depth = 0;
-            let ty = self.parse_type();
-            self.defer_depth = saved;
-            ty?;
+            self.undeferred(Self::parse_type)?;
             if self.at_encoding_end() {
                 return Some(self.d.apply_name_qualifiers(name, self.show_params));
             }
         }
-        let saved = self.defer_depth;
-        self.defer_depth = 0;
-        let mut params = Vec::new();
-        let parsed_params = if self.peek() == Some(b'v')
-            && matches!(self.peek_at(1), None | Some(b'E' | b'.' | b'_'))
-        {
-            self.pos += 1;
-            Some(())
-        } else {
-            let mut ok = Some(());
-            while !self.at_encoding_end() {
-                match self.parse_type() {
-                    Some(ty) if !ty.empty_pack => params.push(ty),
-                    Some(_) => {}
-                    None => {
-                        ok = None;
-                        break;
-                    }
-                }
-            }
-            ok
-        };
-        self.defer_depth = saved;
-        parsed_params?;
+        let params = self.undeferred(Self::parse_bare_params)?;
         Some(self.d.format_params(name, &params))
+    }
+
+    fn parse_bare_params(&mut self) -> Option<Vec<Sym>> {
+        let mut params = Vec::new();
+        if self.peek() == Some(b'v') && matches!(self.peek_at(1), None | Some(b'E' | b'.' | b'_')) {
+            self.pos += 1;
+            return Some(params);
+        }
+        while !self.at_encoding_end() {
+            let ty = self.parse_type()?;
+            if !ty.empty_pack {
+                params.push(ty);
+            }
+        }
+        Some(params)
     }
 
     fn parse_local_name(&mut self) -> Option<Sym> {
         self.eat(b'Z')?;
-        let saved = self.show_params;
-        self.show_params = true;
+        let saved = std::mem::replace(&mut self.show_params, true);
         let parsed = self.parse_local_name_body();
         self.show_params = saved;
         parsed
@@ -1788,11 +1748,9 @@ impl<'a> Parser<'a> {
                 return None;
             }
             self.pos += 2;
-            let saved = self.show_params;
-            self.show_params = true;
-            let parsed = self.parse_encoding_with_params();
+            let saved = std::mem::replace(&mut self.show_params, true);
+            let sym = self.parse_encoding_with_params()?;
             self.show_params = saved;
-            let sym = parsed?;
             self.eat(b'E')?;
             return Some(sym);
         }
@@ -1833,18 +1791,14 @@ impl<'a> Parser<'a> {
     /// Resolve `T_` / `Tn_`. While expanding `Dp`, a pack yields one element.
     fn resolve_template_arg(&mut self, index: usize) -> Option<Sym> {
         let sym = self.d.template_arg(index)?;
-        if !self.expanding || sym.pack == NO_PACK {
+        let Some(expansion) = self.expansion.as_mut().filter(|_| sym.pack != NO_PACK) else {
             return Some(sym);
-        }
-        let pack = sym.pack as usize;
-        let len = self.d.packs.get(pack)?.len();
-        if self.expand_len.is_none() {
-            self.expand_len = Some(len);
-        }
-        if self.expand_len == Some(0) {
+        };
+        let pack = self.d.packs.get(sym.pack as usize)?;
+        if *expansion.len.get_or_insert(pack.len()) == 0 {
             return Some(Sym::blank(self.d.buf.len() as u32));
         }
-        self.d.packs.get(pack)?.get(self.pack_index).copied()
+        pack.get(expansion.index).copied()
     }
 
     /// Returns whether `sym` was recorded.
@@ -1894,11 +1848,9 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_type(&mut self) -> Option<Sym> {
-        self.enter()?;
         self.type_depth += 1;
-        let parsed = self.parse_type_inner();
+        let parsed = self.nested(Self::parse_type_inner);
         self.type_depth -= 1;
-        self.leave();
         parsed
     }
 
@@ -2178,10 +2130,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_thunk(&mut self, covariant: bool) -> Option<Sym> {
-        self.enter()?;
-        let parsed = self.parse_thunk_inner(covariant);
-        self.leave();
-        parsed
+        self.nested(|parser| parser.parse_thunk_inner(covariant))
     }
 
     fn parse_thunk_inner(&mut self, covariant: bool) -> Option<Sym> {
@@ -2462,10 +2411,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_expr(&mut self) -> Option<Expr> {
-        self.enter()?;
-        let parsed = self.parse_expr_parts();
-        self.leave();
-        parsed
+        self.nested(Self::parse_expr_parts)
     }
 
     fn parse_expr_parts(&mut self) -> Option<Expr> {
