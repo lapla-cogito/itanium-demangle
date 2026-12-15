@@ -290,6 +290,19 @@ fn preserves_pointer_declarator_order() {
     expect("_Z1fIJRPA3_iEEvv", "f<int (*&) [3]>");
 }
 #[test]
+fn limits_constructor_name_length() {
+    let ctor = |len: usize| {
+        let class = "A".repeat(len);
+        let demangled = demangle_owned(&format!("_ZN{len}{class}C1Ev"));
+        demangled.map(|text| text == format!("{class}::{class}"))
+    };
+    let max = super::BASE_LEN_MAX as usize;
+    assert_eq!(ctor(max - 1), Some(true));
+    assert_eq!(ctor(max), None);
+    assert_eq!(ctor(max + 1), None);
+}
+
+#[test]
 fn puts_member_pointer_inside_its_group() {
     expect("_Z1fIM1BPFiiEEvv", "f<int (* B::*)(int)>");
     expect("_Z1fIM1BPA3_iEvv", "f<int (* B::*) [3]>");
