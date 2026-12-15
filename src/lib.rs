@@ -371,10 +371,13 @@ impl Demangler {
         self.packs.get(pack)?.get(self.pack_index).copied()
     }
 
-    fn push_sub(&mut self, sym: Sym) {
-        if self.record_subs && !sym.empty_pack {
+    /// Returns whether `sym` was recorded.
+    fn push_sub(&mut self, sym: Sym) -> bool {
+        let record = self.record_subs && !sym.empty_pack;
+        if record {
             self.subs.push(sym);
         }
+        record
     }
 
     fn touch_prefix(&mut self, pos: u32) {
@@ -1593,8 +1596,7 @@ impl<'a> Parser<'a> {
                     so_far = Some(self.parse_unqualified(so_far)?);
                 }
             }
-            self.d.push_sub(so_far?);
-            pushed_last = true;
+            pushed_last = self.d.push_sub(so_far?);
             if self.eat(b'M').is_some() {
                 self.d.legacy_plain = false;
             }
@@ -3060,6 +3062,14 @@ mod tests {
             "f<int, char>(int const&, char const&)::x",
         );
         expect("_ZN3Foo5applyIJ3Bar3BazEEEv", "Foo::apply<Bar, Baz>");
+    }
+
+    #[test]
+    fn pack_expansion_keeps_earlier_substitutions() {
+        expect(
+            "_ZZ1fIJidfcEEvDpN1A1BIT_EENS1_IcEEE1x",
+            "f<int, double, float, char>(A::B<int>, A::B<double>, A::B<float>, A::B<char>, A::B<char>)::x",
+        );
     }
 
     #[test]
