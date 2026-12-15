@@ -25,8 +25,8 @@ One `Demangler` is reused for every name. `cpp_demangle` 0.6.0 is called with `n
 
 | | Median (whole list) | Per name |
 | --- | ---: | ---: |
-| `itanium-demangle` | 6.5 ms | 129 ns |
-| `cpp_demangle` 0.6.0 | 81.1 ms | 1.61 µs |
+| `itanium-demangle` | 5.5 ms | 109 ns |
+| `cpp_demangle` 0.6.0 | 81.7 ms | 1.63 µs |
 
 One can run the Criterion benchmark locally for random subset of the libLLVM symbols:
 
