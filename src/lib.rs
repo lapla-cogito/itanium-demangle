@@ -371,10 +371,18 @@ impl Demangler {
         self.packs.get(pack)?.get(self.pack_index).copied()
     }
 
-    fn push_sub(&mut self, sym: Sym) {
-        if self.record_subs && !sym.empty_pack {
+    /// Returns whether `sym` was recorded.
+    fn push_sub(&mut self, sym: Sym) -> bool {
+        if !self.record_subs {
+            return false;
+        }
+        if sym.empty_pack {
+            // An empty pack has no text, but it still takes a substitution number.
+            self.subs.push(Sym::blank(0));
+        } else {
             self.subs.push(sym);
         }
+        true
     }
 
     fn touch_prefix(&mut self, pos: u32) {
@@ -988,46 +996,43 @@ impl Demangler {
         self.buf.truncate(pos as usize);
     }
 
-    fn range_eq(&self, sym: Sym, text: &str) -> bool {
-        self.sym_bytes(sym) == text.as_bytes()
-    }
-
-    fn write_literal(&mut self, ty: Sym, value: &str) -> Option<Sym> {
+    /// `code` is the mangled spelling of `ty`.
+    ///
+    /// A builtin code has just been written at the tail, so its text can be replaced. `T_` or a
+    /// substitution may also read `int`, but that text belongs to an earlier name.
+    fn write_literal(&mut self, ty: Sym, code: &[u8], value: &str) -> Option<Sym> {
         let (negative, digits) = value
             .strip_prefix('n')
             .map_or((false, value), |digits| (true, digits));
-        if self.range_eq(ty, "bool") && !negative {
-            self.truncate(ty.start);
-            let word = match digits {
-                "0" => "false",
-                "1" => "true",
-                _ => return None,
-            };
-            return Some(self.push_str(word));
-        }
-        if self.range_eq(ty, "std::nullptr_t") {
-            self.truncate(ty.start);
-            return Some(self.push_str("nullptr"));
-        }
-        if self.range_eq(ty, "int") {
-            self.truncate(ty.start);
-            return Some(self.push_number(negative, digits));
-        }
-        if self.range_eq(ty, "float")
-            || self.range_eq(ty, "double")
-            || self.range_eq(ty, "long double")
-        {
-            self.truncate(ty.start);
-            if negative {
-                self.append(b"-");
+        match code {
+            b"b" if !negative => {
+                self.truncate(ty.start);
+                let word = match digits {
+                    "0" => "false",
+                    "1" => "true",
+                    _ => return None,
+                };
+                return Some(self.push_str(word));
             }
-            self.append(b"[");
-            self.append(digits.as_bytes());
-            self.append(b"]");
-            return Some(Sym::span(
-                self.buf.len() as u32 - digits.len() as u32 - 2 - u32::from(negative),
-                self.buf.len() as u32,
-            ));
+            b"Dn" => {
+                self.truncate(ty.start);
+                return Some(self.push_str("nullptr"));
+            }
+            b"i" => {
+                self.truncate(ty.start);
+                return Some(self.push_number(negative, digits));
+            }
+            b"f" | b"d" | b"e" => {
+                self.truncate(ty.start);
+                if negative {
+                    self.append(b"-");
+                }
+                self.append(b"[");
+                self.append(digits.as_bytes());
+                self.append(b"]");
+                return Some(Sym::span(ty.start, self.buf.len() as u32));
+            }
+            _ => {}
         }
         // `(type)number`. The type text stays addressable for substitutions.
         let ty = if ty.side || ty.end as usize != self.buf.len() {
@@ -1052,17 +1057,6 @@ impl Demangler {
         self.append(digits.as_bytes());
         Sym::span(start, self.buf.len() as u32)
     }
-}
-
-fn sym_within(sym: Sym, buf_len: usize, side_len: usize) -> bool {
-    let limit = if sym.side { side_len } else { buf_len } as u32;
-    let ok = |idx: u32| idx <= limit;
-    ok(sym.start)
-        && ok(sym.end)
-        && ok(sym.base_start)
-        && ok(sym.base_end)
-        && (sym.suffix == NO_DECL || ok(sym.suffix))
-        && (sym.group == NO_DECL || ok(sym.group))
 }
 
 fn shift_sym(sym: &mut Sym, pos: u32, amount: u32) {
@@ -1593,8 +1587,7 @@ impl<'a> Parser<'a> {
                     so_far = Some(self.parse_unqualified(so_far)?);
                 }
             }
-            self.d.push_sub(so_far?);
-            pushed_last = true;
+            pushed_last = self.d.push_sub(so_far?);
             if self.eat(b'M').is_some() {
                 self.d.legacy_plain = false;
             }
@@ -1852,8 +1845,6 @@ impl<'a> Parser<'a> {
         let outer_edit = self.d.lowest_edit;
 
         let start = self.d.buf.len() as u32;
-        let side_base = self.d.side.len();
-        let packs_base = self.d.packs.len();
         self.d.expanding = true;
         self.d.pack_index = 0;
         self.d.expand_len = None;
@@ -1867,13 +1858,17 @@ impl<'a> Parser<'a> {
                 if self.d.lowest_edit < start {
                     return None;
                 }
-                self.d.truncate(start);
-                self.d.side.truncate(side_base);
-                self.d.packs.truncate(packs_base);
-                // Drop the substitutions that named the discarded text.
-                self.d
+                // Nothing is printed, but later substitutions may name parts of the pattern. A
+                // nested name can extend a scope that was already at the tail, so its text may
+                // begin before `start`.
+                let from = self
+                    .d
                     .subs
-                    .retain(|sym| sym_within(*sym, start as usize, side_base));
+                    .iter()
+                    .filter(|sym| !sym.side && sym.end > start)
+                    .fold(start, |from, sym| from.min(sym.start));
+                self.d.evict_junk(from, self.d.buf.len() as u32)?;
+                self.d.truncate(start);
                 Sym::blank(start)
             }
             Some(len) => {
@@ -2066,19 +2061,16 @@ impl<'a> Parser<'a> {
         if self.peek() == Some(b'Z') {
             return None;
         }
+        let code_start = self.pos;
         let ty = self.parse_type()?;
-        if self.peek() == Some(b'E') && self.d.range_eq(ty, "std::nullptr_t") {
-            self.pos += 1;
-            self.d.truncate(ty.start);
-            return Some(self.d.push_str("nullptr"));
-        }
+        let code = &self.input[code_start..self.pos];
         let start = self.pos;
         while self.peek().is_some_and(|byte| byte != b'E') {
             self.pos += 1;
         }
         let value = std::str::from_utf8(&self.input[start..self.pos]).ok()?;
         self.eat(b'E')?;
-        self.d.write_literal(ty, value)
+        self.d.write_literal(ty, code, value)
     }
 
     fn parse_template_param(&mut self) -> Option<Sym> {
@@ -2233,9 +2225,7 @@ impl<'a> Parser<'a> {
             }
             b'D' if self.peek_at(1) == Some(b'p') => {
                 let sym = self.parse_pack_expansion()?;
-                if !sym.empty_pack {
-                    self.d.push_sub(sym);
-                }
+                self.d.push_sub(sym);
                 Some(sym)
             }
             b'D' if self.function_prefix() => {
@@ -3060,6 +3050,39 @@ mod tests {
             "f<int, char>(int const&, char const&)::x",
         );
         expect("_ZN3Foo5applyIJ3Bar3BazEEEv", "Foo::apply<Bar, Baz>");
+    }
+
+    #[test]
+    fn empty_pack_expansion_keeps_substitution_numbers() {
+        expect("_ZZ1fIJEEvDp1AIT_E1B1C1DS0_E1x", "f<>(B, C, D, A)::x");
+        expect("_ZZ1fIJEEvDp1AIT_E1B1C1DS4_E1x", "f<>(B, C, D, B)::x");
+        expect("_ZZ1fIJEEvDpN1A1BIT_EENS1_IcEEE1x", "f<>(A::B<char>)::x");
+        // `N::M::A` extends the text of the parameter before it.
+        expect("_ZZ1fIJEEvN1N1MEDpNS1_1AIT_EEE1x", "f<>(N::M)::x");
+        expect(
+            "_ZZ1fIJEEvN1N1MEDpNS1_1AIT_EES2_E1x",
+            "f<>(N::M, N::M::A)::x",
+        );
+    }
+
+    #[test]
+    fn literal_of_dependent_type_keeps_its_cast() {
+        expect("_ZZ1fIiEv1AILT_3EEE1x", "f<int>(A<(int)3>)::x");
+        expect("_ZZ1fIbEv1AILT_1EEE1x", "f<bool>(A<(bool)1>)::x");
+        expect("_ZZ1fIdEv1AILT_3ff0EEE1x", "f<double>(A<(double)3ff0>)::x");
+        expect(
+            "_ZZ1fIJidEEvDp1AILT_3EEE1x",
+            "f<int, double>(A<(int)3>, A<(double)3>)::x",
+        );
+        expect("_Z1fIL3int5ES0_Evv", "f<(int)5, int>");
+    }
+
+    #[test]
+    fn pack_expansion_keeps_earlier_substitutions() {
+        expect(
+            "_ZZ1fIJidfcEEvDpN1A1BIT_EENS1_IcEEE1x",
+            "f<int, double, float, char>(A::B<int>, A::B<double>, A::B<float>, A::B<char>, A::B<char>)::x",
+        );
     }
 
     #[test]
